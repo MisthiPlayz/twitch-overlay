@@ -1,0 +1,27 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libobs-dev libssl-dev libfreetype-dev libfontconfig-dev libpng-dev
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Stage
+        run: cmake --install build --prefix dist
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: twitch-chat-overlay-linux-x86_64
+          path: dist
