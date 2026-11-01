@@ -1,6 +1,7 @@
 #include "render.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace {
@@ -19,6 +20,15 @@ inline uint32_t premulColor(uint32_t rgb, uint32_t a)
     uint32_t g = div255(((rgb >> 8) & 255) * a);
     uint32_t b = div255((rgb & 255) * a);
     return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
+inline uint32_t scalePx(uint32_t s, uint32_t a)
+{
+    uint32_t sa = div255((s >> 24) * a);
+    uint32_t r = div255(((s >> 16) & 255) * a);
+    uint32_t g = div255(((s >> 8) & 255) * a);
+    uint32_t b = div255((s & 255) * a);
+    return (sa << 24) | (r << 16) | (g << 8) | b;
 }
 
 inline void over(uint32_t& d, uint32_t s)
@@ -88,7 +98,7 @@ void drawGlyph(Bitmap& bm, const Glyph& g, int ox, int oy, uint32_t rgb, uint32_
     }
 }
 
-void drawEmote(Bitmap& bm, const EmoteImg& e, int x, int y)
+void drawEmote(Bitmap& bm, const EmoteImg& e, int x, int y, uint32_t alpha)
 {
     for (int row = 0; row < e.h; ++row) {
         int yy = y + row;
@@ -98,8 +108,10 @@ void drawEmote(Bitmap& bm, const EmoteImg& e, int x, int y)
             int xx = x + col;
             if (xx < 0 || xx >= bm.w)
                 continue;
-            over(bm.px[static_cast<size_t>(yy) * static_cast<size_t>(bm.w) + static_cast<size_t>(xx)],
-                 e.px[static_cast<size_t>(row) * static_cast<size_t>(e.w) + static_cast<size_t>(col)]);
+            uint32_t s = e.px[static_cast<size_t>(row) * static_cast<size_t>(e.w) + static_cast<size_t>(col)];
+            if (alpha != 255)
+                s = scalePx(s, alpha);
+            over(bm.px[static_cast<size_t>(yy) * static_cast<size_t>(bm.w) + static_cast<size_t>(xx)], s);
         }
     }
 }
@@ -110,6 +122,7 @@ struct Item {
     const EmoteImg* img = nullptr;
     int w = 0;
     uint32_t color = 0;
+    uint32_t alpha = 255;
 };
 
 struct Placed {
@@ -118,11 +131,12 @@ struct Placed {
     int line;
 };
 
-Item makeWord(Font& font, std::u32string s, uint32_t color)
+Item makeWord(Font& font, std::u32string s, uint32_t color, uint32_t alpha)
 {
     Item it;
     it.kind = Item::Word;
     it.color = color;
+    it.alpha = alpha;
     for (char32_t c : s)
         it.w += font.glyph(c).adv;
     it.text = std::move(s);
@@ -150,11 +164,16 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
     std::vector<Item> items;
     items.reserve(m.text.size() / 4 + 4);
 
+    const uint32_t userA = static_cast<uint32_t>(std::clamp(st.userAlpha, 0, 255));
+    const uint32_t textA = static_cast<uint32_t>(std::clamp(st.textAlpha, 0, 255));
+    const uint32_t emoteA = static_cast<uint32_t>(std::clamp(st.emoteAlpha, 0, 255));
+    const uint32_t shadowA = static_cast<uint32_t>(std::clamp(st.shadowAlpha, 0, 255));
+
     if (!m.system) {
         std::u32string head = m.user;
         if (!m.action)
             head += U':';
-        items.push_back(makeWord(font, std::move(head), userRgb));
+        items.push_back(makeWord(font, std::move(head), userRgb, userA));
         Item sp;
         sp.kind = Item::Space;
         sp.w = spaceW;
@@ -166,7 +185,7 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
     std::u32string word;
     auto flush = [&]() {
         if (!word.empty()) {
-            items.push_back(makeWord(font, std::move(word), bodyRgb));
+            items.push_back(makeWord(font, std::move(word), bodyRgb, textA));
             word.clear();
         }
     };
@@ -184,9 +203,10 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
                 e.kind = Item::Emote;
                 e.img = img;
                 e.w = img->w;
+                e.alpha = emoteA;
                 items.push_back(std::move(e));
             } else {
-                items.push_back(makeWord(font, text.substr(sp.start, sp.end - sp.start + 1), bodyRgb));
+                items.push_back(makeWord(font, text.substr(sp.start, sp.end - sp.start + 1), bodyRgb, textA));
             }
             i = static_cast<size_t>(sp.end) + 1;
             ++ei;
@@ -244,6 +264,7 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
                 part.text = it.text.substr(start, k - start);
                 part.w = w;
                 part.color = it.color;
+                part.alpha = it.alpha;
                 placed.push_back({std::move(part), 0, line});
                 right = std::max(right, w);
                 x = w;
@@ -279,9 +300,10 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
                 continue;
             int px = st.pad + p.x;
             int base = vpad + p.line * lh + font.ascent() + 1;
+            const uint32_t sa = div255(shadowA * p.it.alpha);
             for (char32_t c : p.it.text) {
                 const Glyph& g = font.glyph(c);
-                drawGlyph(out, g, px + 1, base + 1, 0, 153);
+                drawGlyph(out, g, px + 1, base + 1, st.shadowColor, sa);
                 px += g.adv;
             }
         }
@@ -290,30 +312,132 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
         int px = st.pad + p.x;
         int top = vpad + p.line * lh;
         if (p.it.kind == Item::Emote) {
-            drawEmote(out, *p.it.img, px, top);
+            drawEmote(out, *p.it.img, px, top, p.it.alpha);
             continue;
         }
         int base = top + font.ascent() + 1;
         for (char32_t c : p.it.text) {
             const Glyph& g = font.glyph(c);
-            drawGlyph(out, g, px, base, p.it.color, 255);
+            drawGlyph(out, g, px, base, p.it.color, p.it.alpha);
             px += g.adv;
         }
     }
     return out;
 }
 
-void blit(const Bitmap& b, std::vector<uint32_t>& canvas, int cw, int ch, int y)
+namespace {
+
+uint32_t sampleBilinear(const Bitmap& b, float u, float v, int minRow)
 {
-    int w = std::min(b.w, cw);
-    if (w <= 0)
-        return;
-    for (int r = 0; r < b.h; ++r) {
-        int yy = y + r;
-        if (yy < 0 || yy >= ch)
+    float fu = std::clamp(u, 0.0f, static_cast<float>(b.w - 1));
+    float fv = std::clamp(v, static_cast<float>(minRow), static_cast<float>(b.h - 1));
+    int x0 = static_cast<int>(fu);
+    int y0 = static_cast<int>(fv);
+    int x1 = std::min(x0 + 1, b.w - 1);
+    int y1 = std::min(y0 + 1, b.h - 1);
+    uint32_t wx = static_cast<uint32_t>((fu - static_cast<float>(x0)) * 256.0f);
+    uint32_t wy = static_cast<uint32_t>((fv - static_cast<float>(y0)) * 256.0f);
+    const uint32_t* p00 = &b.px[static_cast<size_t>(y0) * static_cast<size_t>(b.w)];
+    const uint32_t* p10 = &b.px[static_cast<size_t>(y1) * static_cast<size_t>(b.w)];
+    uint32_t out = 0;
+    for (int shift = 0; shift < 32; shift += 8) {
+        uint32_t c00 = (p00[x0] >> shift) & 255;
+        uint32_t c01 = (p00[x1] >> shift) & 255;
+        uint32_t c10 = (p10[x0] >> shift) & 255;
+        uint32_t c11 = (p10[x1] >> shift) & 255;
+        uint32_t top = c00 * (256 - wx) + c01 * wx;
+        uint32_t bot = c10 * (256 - wx) + c11 * wx;
+        uint32_t c = (top * (256 - wy) + bot * wy + 32768) >> 16;
+        out |= std::min(255u, c) << shift;
+    }
+    return out;
+}
+
+}
+
+uint32_t premultiplied(uint32_t argb)
+{
+    return premulColor(argb & 0xFFFFFF, argb >> 24);
+}
+
+void unpremultiply(std::vector<uint32_t>& px)
+{
+    uint32_t prevIn = 0;
+    uint32_t prevOut = 0;
+    for (uint32_t& p : px) {
+        const uint32_t a = p >> 24;
+        if (a == 255)
             continue;
-        std::memcpy(&canvas[static_cast<size_t>(yy) * static_cast<size_t>(cw)],
-                    &b.px[static_cast<size_t>(r) * static_cast<size_t>(b.w)],
-                    static_cast<size_t>(w) * sizeof(uint32_t));
+        if (a == 0) {
+            p = 0;
+            continue;
+        }
+        if (p == prevIn) {
+            p = prevOut;
+            continue;
+        }
+        prevIn = p;
+        uint32_t r = std::min(255u, (((p >> 16) & 255) * 255 + a / 2) / a);
+        uint32_t g = std::min(255u, (((p >> 8) & 255) * 255 + a / 2) / a);
+        uint32_t b = std::min(255u, ((p & 255) * 255 + a / 2) / a);
+        p = (a << 24) | (r << 16) | (g << 8) | b;
+        prevOut = p;
+    }
+}
+
+void blit(const Bitmap& b, std::vector<uint32_t>& canvas, int cw, int ch, int y, const BlitFx& fx)
+{
+    if (b.w <= 0 || b.h <= 0 || fx.alpha <= 0)
+        return;
+    const int vis = fx.visH < 0 ? b.h : std::min(fx.visH, b.h);
+    if (vis <= 0)
+        return;
+    const int srcTop = b.h - vis;
+    const uint32_t a = static_cast<uint32_t>(std::min(fx.alpha, 255));
+
+    if (std::fabs(fx.scale - 1.0f) <= 0.002f) {
+        const int x0 = fx.dx;
+        const int c0 = std::max(0, -x0);
+        const int c1 = std::min(b.w, cw - x0);
+        if (c1 <= c0)
+            return;
+        for (int r = 0; r < vis; ++r) {
+            int yy = y + fx.dy + r;
+            if (yy < 0 || yy >= ch)
+                continue;
+            const uint32_t* src = &b.px[static_cast<size_t>(srcTop + r) * static_cast<size_t>(b.w)];
+            uint32_t* dst = &canvas[static_cast<size_t>(yy) * static_cast<size_t>(cw)];
+            if (a == 255) {
+                for (int c = c0; c < c1; ++c)
+                    over(dst[x0 + c], src[c]);
+            } else {
+                for (int c = c0; c < c1; ++c)
+                    over(dst[x0 + c], scalePx(src[c], a));
+            }
+        }
+        return;
+    }
+
+    const float sc = std::max(fx.scale, 0.01f);
+    const float cx = static_cast<float>(fx.dx) + static_cast<float>(b.w) * 0.5f;
+    const float cy = static_cast<float>(y + fx.dy) + static_cast<float>(vis) * 0.5f;
+    const float left = cx - static_cast<float>(b.w) * sc * 0.5f;
+    const float top = cy - static_cast<float>(vis) * sc * 0.5f;
+    const int xa = std::max(0, static_cast<int>(std::floor(left)));
+    const int xb = std::min(cw, static_cast<int>(std::ceil(left + static_cast<float>(b.w) * sc)));
+    const int ya = std::max(0, static_cast<int>(std::floor(top)));
+    const int yb = std::min(ch, static_cast<int>(std::ceil(top + static_cast<float>(vis) * sc)));
+    for (int yy = ya; yy < yb; ++yy) {
+        float v = (static_cast<float>(yy) + 0.5f - top) / sc - 0.5f;
+        if (v < -0.5f || v > static_cast<float>(vis) - 0.5f)
+            continue;
+        uint32_t* dst = &canvas[static_cast<size_t>(yy) * static_cast<size_t>(cw)];
+        for (int xx = xa; xx < xb; ++xx) {
+            float u = (static_cast<float>(xx) + 0.5f - left) / sc - 0.5f;
+            if (u < -0.5f || u > static_cast<float>(b.w) - 0.5f)
+                continue;
+            uint32_t s = sampleBilinear(b, u, v + static_cast<float>(srcTop), srcTop);
+            over(dst[xx], a == 255 ? s : scalePx(s, a));
+        }
     }
 }
