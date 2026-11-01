@@ -1,11 +1,14 @@
 #include <obs-module.h>
 #include <util/platform.h>
 
+#include "backdrop.hpp"
 #include "irc.hpp"
 #include "render.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <deque>
@@ -20,12 +23,25 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+enum Fx { FxFade = 0, FxLeft = 1, FxRight = 2, FxUp = 3, FxDown = 4, FxZoom = 5, FxPop = 6, FxHeight = 7 };
+
+struct AnimCfg {
+    bool on = false;
+    int type = FxFade;
+    int ms = 300;
+};
+
 struct Settings {
     std::string channel;
     std::string face = "Sans Serif";
     bool bold = false;
     bool italic = false;
     int fontPx = 24;
+    AnimCfg animIn;
+    AnimCfg animOut;
+    bool smooth = true;
+    int blur = 0;
+    int opacity = 100;
     Style style;
 };
 
@@ -33,11 +49,103 @@ struct Entry {
     ChatMsg msg;
     Bitmap bm;
     Clock::time_point at;
+    Clock::time_point leaveAt;
+    bool leaving = false;
+    bool fresh = true;
+    float y = 0.0f;
+};
+
+struct Pose {
+    float alpha = 1.0f;
+    float dx = 0.0f;
+    float dy = 0.0f;
+    float scale = 1.0f;
+    float hv = 1.0f;
+};
+
+struct Slot {
+    Pose pose;
+    int vis = 0;
+    float target = 0.0f;
 };
 
 int clampInt(long long v, int lo, int hi)
 {
     return static_cast<int>(v < lo ? lo : (v > hi ? hi : v));
+}
+
+uint32_t rgbOf(obs_data_t* d, const char* key)
+{
+    uint32_t c = static_cast<uint32_t>(obs_data_get_int(d, key));
+    return ((c & 255) << 16) | (((c >> 8) & 255) << 8) | ((c >> 16) & 255);
+}
+
+int alphaOf(obs_data_t* d, const char* key)
+{
+    return (clampInt(obs_data_get_int(d, key), 0, 100) * 255 + 50) / 100;
+}
+
+float progressOf(Clock::time_point start, Clock::time_point now, int ms)
+{
+    if (ms <= 0)
+        return 1.0f;
+    float p = std::chrono::duration<float, std::milli>(now - start).count() / static_cast<float>(ms);
+    return std::clamp(p, 0.0f, 1.0f);
+}
+
+float easeBack(float p)
+{
+    const float c1 = 1.70158f;
+    const float c3 = c1 + 1.0f;
+    float q = p - 1.0f;
+    return 1.0f + c3 * q * q * q + c1 * q * q;
+}
+
+Pose poseFor(int type, bool entering, float p, int w, int h, int canvasW)
+{
+    Pose ps;
+    const float q = 1.0f - p;
+    const float v = entering ? 1.0f - q * q * q : 1.0f - p * p;
+    const float away = 1.0f - v;
+    const float dir = entering ? 1.0f : -1.0f;
+    switch (type) {
+    case FxLeft:
+        ps.dx = -away * static_cast<float>(w);
+        ps.alpha = v;
+        break;
+    case FxRight:
+        ps.dx = away * static_cast<float>(canvasW);
+        ps.alpha = v;
+        break;
+    case FxUp:
+        ps.dy = dir * away * static_cast<float>(h);
+        ps.alpha = v;
+        break;
+    case FxDown:
+        ps.dy = -dir * away * static_cast<float>(h);
+        ps.alpha = v;
+        break;
+    case FxZoom:
+        ps.scale = 0.6f + 0.4f * v;
+        ps.alpha = v;
+        break;
+    case FxPop:
+        if (entering) {
+            ps.scale = 0.4f + 0.6f * easeBack(p);
+            ps.alpha = std::min(1.0f, p * 3.0f);
+        } else {
+            ps.alpha = v;
+        }
+        break;
+    case FxHeight:
+        ps.hv = v;
+        ps.alpha = v;
+        break;
+    default:
+        ps.alpha = v;
+        break;
+    }
+    return ps;
 }
 
 Settings readSettings(obs_data_t* d)
@@ -77,10 +185,25 @@ Settings readSettings(obs_data_t* d)
     st.twitchColors = obs_data_get_bool(d, "twitch_colors");
     st.shadow = obs_data_get_bool(d, "shadow");
 
-    uint32_t tc = static_cast<uint32_t>(obs_data_get_int(d, "text_color"));
-    st.textColor = ((tc & 255) << 16) | (((tc >> 8) & 255) << 8) | ((tc >> 16) & 255);
-    uint32_t bc = static_cast<uint32_t>(obs_data_get_int(d, "bg_color"));
-    st.bg = (((bc >> 24) & 255) << 24) | ((bc & 255) << 16) | (((bc >> 8) & 255) << 8) | ((bc >> 16) & 255);
+    st.textColor = rgbOf(d, "text_color");
+    st.textAlpha = alphaOf(d, "text_opacity");
+    st.userAlpha = alphaOf(d, "user_opacity");
+    st.emoteAlpha = alphaOf(d, "emote_opacity");
+    st.shadowColor = rgbOf(d, "shadow_color");
+    st.shadowAlpha = alphaOf(d, "shadow_opacity");
+    st.bg = (static_cast<uint32_t>(alphaOf(d, "bg_opacity")) << 24) | rgbOf(d, "bg_color");
+    st.window = (static_cast<uint32_t>(alphaOf(d, "win_opacity")) << 24) | rgbOf(d, "win_color");
+
+    s.blur = clampInt(obs_data_get_int(d, "win_blur"), 0, 100);
+    s.opacity = clampInt(obs_data_get_int(d, "opacity"), 0, 100);
+
+    s.animIn.on = obs_data_get_bool(d, "anim_in");
+    s.animIn.type = clampInt(obs_data_get_int(d, "anim_in_type"), 0, 7);
+    s.animIn.ms = clampInt(obs_data_get_int(d, "anim_in_ms"), 50, 3000);
+    s.animOut.on = obs_data_get_bool(d, "anim_out");
+    s.animOut.type = clampInt(obs_data_get_int(d, "anim_out_type"), 0, 7);
+    s.animOut.ms = clampInt(obs_data_get_int(d, "anim_out_ms"), 50, 3000);
+    s.smooth = obs_data_get_bool(d, "anim_smooth");
     return s;
 }
 
@@ -101,8 +224,9 @@ private:
     void loop();
     bool applyConfig(const Settings& s);
     void addMessage(ChatMsg&& m);
-    bool expire();
-    void compose();
+    bool expire(Clock::time_point now);
+    void compose(Clock::time_point now);
+    Pose poseOf(const Entry& e, Clock::time_point now, bool& busy) const;
     Clock::time_point wakeAt() const;
 
     std::string cacheDir_;
@@ -119,12 +243,17 @@ private:
     bool canvasDirty_ = false;
     std::atomic<uint32_t> w_{480};
     std::atomic<uint32_t> h_{720};
+    std::atomic<int> blur_{0};
+    std::atomic<int> opacity_{100};
 
     Settings cur_;
     Font font_;
     bool fontReady_ = false;
     EmoteStore emotes_;
     std::deque<Entry> hist_;
+    std::vector<Slot> layout_;
+    bool animating_ = false;
+    Clock::time_point lastCompose_{};
     std::string wantChannel_;
     Clock::time_point joinAt_ = Clock::time_point::max();
     IrcClient irc_;
@@ -132,6 +261,7 @@ private:
     gs_texture_t* tex_ = nullptr;
     int texW_ = 0;
     int texH_ = 0;
+    Backdrop backdrop_;
 
     std::thread worker_;
 };
@@ -157,11 +287,11 @@ Overlay::~Overlay()
     cv_.notify_all();
     worker_.join();
     irc_.stop();
-    if (tex_) {
-        obs_enter_graphics();
+    obs_enter_graphics();
+    if (tex_)
         gs_texture_destroy(tex_);
-        obs_leave_graphics();
-    }
+    backdrop_.release();
+    obs_leave_graphics();
 }
 
 void Overlay::update(obs_data_t* d)
@@ -169,6 +299,8 @@ void Overlay::update(obs_data_t* d)
     Settings s = readSettings(d);
     w_ = static_cast<uint32_t>(s.style.width);
     h_ = static_cast<uint32_t>(s.style.height);
+    blur_ = s.blur;
+    opacity_ = s.opacity;
     {
         std::lock_guard<std::mutex> lk(mx_);
         pending_ = std::move(s);
@@ -191,19 +323,47 @@ void Overlay::push(ChatMsg&& m)
 Clock::time_point Overlay::wakeAt() const
 {
     Clock::time_point t = joinAt_;
-    if (cur_.style.ttl > 0 && !hist_.empty())
-        t = std::min(t, hist_.front().at + std::chrono::seconds(cur_.style.ttl));
+    if (animating_)
+        t = std::min(t, lastCompose_ + std::chrono::milliseconds(16));
+    if (cur_.style.ttl > 0) {
+        const auto life = std::chrono::seconds(cur_.style.ttl);
+        const auto outDur = std::chrono::milliseconds(cur_.animOut.ms);
+        for (const Entry& e : hist_) {
+            if (!e.leaving)
+                t = std::min(t, e.at + life);
+            else if (cur_.animOut.on)
+                t = std::min(t, e.leaveAt + outDur);
+        }
+    }
     return t;
 }
 
-bool Overlay::expire()
+bool Overlay::expire(Clock::time_point now)
 {
-    if (cur_.style.ttl <= 0)
-        return false;
-    Clock::time_point limit = Clock::now() - std::chrono::seconds(cur_.style.ttl);
     bool any = false;
-    while (!hist_.empty() && hist_.front().at <= limit) {
-        hist_.pop_front();
+    if (cur_.style.ttl <= 0) {
+        for (Entry& e : hist_) {
+            if (e.leaving) {
+                e.leaving = false;
+                any = true;
+            }
+        }
+        return any;
+    }
+    const auto life = std::chrono::seconds(cur_.style.ttl);
+    const auto outDur = std::chrono::milliseconds(cur_.animOut.ms);
+    for (Entry& e : hist_) {
+        if (!e.leaving && now >= e.at + life) {
+            e.leaving = true;
+            e.leaveAt = now;
+            any = true;
+        }
+    }
+    const bool animOut = cur_.animOut.on;
+    auto gone = [&](const Entry& e) { return e.leaving && (!animOut || now >= e.leaveAt + outDur); };
+    auto end = std::remove_if(hist_.begin(), hist_.end(), gone);
+    if (end != hist_.end()) {
+        hist_.erase(end, hist_.end());
         any = true;
     }
     return any;
@@ -242,32 +402,109 @@ void Overlay::addMessage(ChatMsg&& m)
         return;
     e.msg = std::move(m);
     e.at = Clock::now();
+    e.fresh = true;
     hist_.push_back(std::move(e));
     if (hist_.size() > 128)
         hist_.pop_front();
 }
 
-void Overlay::compose()
+Pose Overlay::poseOf(const Entry& e, Clock::time_point now, bool& busy) const
 {
-    const int W = cur_.style.width;
-    const int H = cur_.style.height;
-    canvas_.assign(static_cast<size_t>(W) * static_cast<size_t>(H), 0);
+    if (e.leaving) {
+        if (!cur_.animOut.on)
+            return Pose();
+        float p = progressOf(e.leaveAt, now, cur_.animOut.ms);
+        if (p < 1.0f)
+            busy = true;
+        return poseFor(cur_.animOut.type, false, p, e.bm.w, e.bm.h, cur_.style.width);
+    }
+    if (cur_.animIn.on) {
+        float p = progressOf(e.at, now, cur_.animIn.ms);
+        if (p < 1.0f) {
+            busy = true;
+            return poseFor(cur_.animIn.type, true, p, e.bm.w, e.bm.h, cur_.style.width);
+        }
+    }
+    return Pose();
+}
+
+void Overlay::compose(Clock::time_point now)
+{
+    const Style& st = cur_.style;
+    const int W = st.width;
+    const int H = st.height;
+    canvas_.assign(static_cast<size_t>(W) * static_cast<size_t>(H), premultiplied(st.window));
     cw_ = W;
     ch_ = H;
-    int y = H - cur_.style.pad;
-    size_t cut = 0;
-    for (size_t i = hist_.size(); i-- > 0;) {
-        const Bitmap& b = hist_[i].bm;
-        y -= b.h;
-        blit(b, canvas_, W, H, y);
-        if (y <= 0) {
-            cut = i;
-            break;
+
+    float dt = 0.0f;
+    if (animating_)
+        dt = std::clamp(std::chrono::duration<float>(now - lastCompose_).count(), 0.0f, 0.1f);
+    lastCompose_ = now;
+    const float k = 1.0f - std::exp(-dt / 0.08f);
+
+    const size_t n = hist_.size();
+    layout_.resize(n);
+    bool busy = false;
+    float shift = 0.0f;
+    int y = H - st.pad;
+    for (size_t i = n; i-- > 0;) {
+        Entry& e = hist_[i];
+        Slot& s = layout_[i];
+        s.pose = poseOf(e, now, busy);
+        s.vis = std::clamp(static_cast<int>(std::lround(static_cast<float>(e.bm.h) * s.pose.hv)), 0, e.bm.h);
+        const int gap = static_cast<int>(std::lround(static_cast<float>(st.gap) * s.pose.hv));
+        y -= s.vis;
+        s.target = static_cast<float>(y);
+        if (e.fresh)
+            shift += static_cast<float>(s.vis + gap);
+        y -= gap;
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        Entry& e = hist_[i];
+        const Slot& s = layout_[i];
+        if (cur_.smooth) {
+            if (e.fresh)
+                e.y = s.target + shift;
+            else
+                e.y += (s.target - e.y) * k;
+            if (std::fabs(s.target - e.y) < 0.5f)
+                e.y = s.target;
+            else
+                busy = true;
+        } else {
+            e.y = s.target;
         }
-        y -= cur_.style.gap;
+        e.fresh = false;
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        const Entry& e = hist_[i];
+        const Slot& s = layout_[i];
+        if (s.vis <= 0)
+            continue;
+        BlitFx fx;
+        fx.alpha = static_cast<int>(std::lround(std::clamp(s.pose.alpha, 0.0f, 1.0f) * 255.0f));
+        fx.dx = static_cast<int>(std::lround(s.pose.dx));
+        fx.dy = static_cast<int>(std::lround(s.pose.dy));
+        fx.scale = s.pose.scale;
+        fx.visH = s.vis < e.bm.h ? s.vis : -1;
+        blit(e.bm, canvas_, W, H, static_cast<int>(std::lround(e.y)), fx);
+    }
+
+    size_t cut = 0;
+    while (cut < n) {
+        const Slot& s = layout_[cut];
+        if (static_cast<int>(std::lround(hist_[cut].y)) + s.vis <= 0 && static_cast<int>(s.target) + s.vis <= 0)
+            ++cut;
+        else
+            break;
     }
     if (cut > 0)
         hist_.erase(hist_.begin(), hist_.begin() + static_cast<long>(cut));
+    unpremultiply(canvas_);
+    animating_ = busy;
     canvasDirty_ = true;
 }
 
@@ -314,10 +551,13 @@ void Overlay::loop()
             lk.lock();
             changed = true;
         }
-        if (expire())
+        Clock::time_point now = Clock::now();
+        if (expire(now))
+            changed = true;
+        if (animating_)
             changed = true;
         if (changed)
-            compose();
+            compose(now);
     }
 }
 
@@ -343,15 +583,32 @@ void Overlay::render()
     if (!tex_)
         return;
 
+    const int pct = opacity_.load();
+    if (pct <= 0)
+        return;
+    const float opacity = static_cast<float>(pct) / 100.0f;
+    const int blur = blur_.load();
+    bool glass = false;
+    if (blur > 0)
+        glass = backdrop_.blur(static_cast<float>(blur) * 0.6f);
+    else
+        backdrop_.idle();
+
     gs_effect_t* effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
     const bool previous = gs_framebuffer_srgb_enabled();
     gs_enable_framebuffer_srgb(true);
     gs_blend_state_push();
-    gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-    gs_eparam_t* param = gs_effect_get_param_by_name(effect, "image");
-    gs_effect_set_texture_srgb(param, tex_);
-    while (gs_effect_loop(effect, "Draw"))
-        gs_draw_sprite(tex_, 0, static_cast<uint32_t>(texW_), static_cast<uint32_t>(texH_));
+    if (glass) {
+        gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+        backdrop_.drawBlurred(static_cast<uint32_t>(texW_), static_cast<uint32_t>(texH_), opacity);
+    }
+    gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+    if (opacity >= 1.0f || !backdrop_.drawImage(tex_, static_cast<uint32_t>(texW_), static_cast<uint32_t>(texH_), opacity)) {
+        gs_eparam_t* param = gs_effect_get_param_by_name(effect, "image");
+        gs_effect_set_texture_srgb(param, tex_);
+        while (gs_effect_loop(effect, "Draw"))
+            gs_draw_sprite(tex_, 0, static_cast<uint32_t>(texW_), static_cast<uint32_t>(texH_));
+    }
     gs_blend_state_pop();
     gs_enable_framebuffer_srgb(previous);
 }
@@ -361,13 +618,30 @@ void defaults(obs_data_t* d)
     obs_data_set_default_string(d, "channel", "");
     obs_data_set_default_int(d, "width", 480);
     obs_data_set_default_int(d, "height", 720);
+    obs_data_set_default_int(d, "opacity", 100);
     obs_data_set_default_int(d, "pad", 6);
     obs_data_set_default_int(d, "gap", 4);
     obs_data_set_default_int(d, "ttl", 0);
+    obs_data_set_default_int(d, "win_color", 0xFF000000);
+    obs_data_set_default_int(d, "win_opacity", 0);
+    obs_data_set_default_int(d, "win_blur", 0);
+    obs_data_set_default_int(d, "bg_color", 0xFF000000);
+    obs_data_set_default_int(d, "bg_opacity", 40);
+    obs_data_set_default_int(d, "text_color", 0xFFFFFFFF);
+    obs_data_set_default_int(d, "text_opacity", 100);
+    obs_data_set_default_int(d, "user_opacity", 100);
+    obs_data_set_default_int(d, "emote_opacity", 100);
     obs_data_set_default_bool(d, "twitch_colors", true);
     obs_data_set_default_bool(d, "shadow", true);
-    obs_data_set_default_int(d, "text_color", 0xFFFFFFFF);
-    obs_data_set_default_int(d, "bg_color", 0x66000000);
+    obs_data_set_default_int(d, "shadow_color", 0xFF000000);
+    obs_data_set_default_int(d, "shadow_opacity", 60);
+    obs_data_set_default_bool(d, "anim_in", true);
+    obs_data_set_default_int(d, "anim_in_type", FxUp);
+    obs_data_set_default_int(d, "anim_in_ms", 300);
+    obs_data_set_default_bool(d, "anim_out", true);
+    obs_data_set_default_int(d, "anim_out_type", FxFade);
+    obs_data_set_default_int(d, "anim_out_ms", 300);
+    obs_data_set_default_bool(d, "anim_smooth", true);
     obs_data_t* f = obs_data_create();
     obs_data_set_default_string(f, "face", "Sans Serif");
     obs_data_set_default_string(f, "style", "");
@@ -377,20 +651,79 @@ void defaults(obs_data_t* d)
     obs_data_release(f);
 }
 
+void addPercent(obs_properties_t* p, const char* key, const char* label)
+{
+    obs_property_t* pr = obs_properties_add_int_slider(p, key, label, 0, 100, 1);
+    obs_property_int_set_suffix(pr, "%");
+}
+
+void addAnimation(obs_properties_t* p, const char* key, const char* label, bool entering)
+{
+    std::string typeKey = std::string(key) + "_type";
+    std::string msKey = std::string(key) + "_ms";
+    obs_properties_t* g = obs_properties_create();
+    obs_property_t* list = obs_properties_add_list(g, typeKey.c_str(), "Style", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(list, "Fade", FxFade);
+    if (entering) {
+        obs_property_list_add_int(list, "Slide in from left", FxLeft);
+        obs_property_list_add_int(list, "Slide in from right", FxRight);
+        obs_property_list_add_int(list, "Slide in from below", FxUp);
+        obs_property_list_add_int(list, "Slide in from above", FxDown);
+        obs_property_list_add_int(list, "Zoom in", FxZoom);
+        obs_property_list_add_int(list, "Pop", FxPop);
+        obs_property_list_add_int(list, "Grow", FxHeight);
+    } else {
+        obs_property_list_add_int(list, "Slide out to left", FxLeft);
+        obs_property_list_add_int(list, "Slide out to right", FxRight);
+        obs_property_list_add_int(list, "Slide out upward", FxUp);
+        obs_property_list_add_int(list, "Slide out downward", FxDown);
+        obs_property_list_add_int(list, "Zoom out", FxZoom);
+        obs_property_list_add_int(list, "Shrink", FxHeight);
+    }
+    obs_property_t* ms = obs_properties_add_int_slider(g, msKey.c_str(), "Duration", 50, 3000, 10);
+    obs_property_int_set_suffix(ms, " ms");
+    obs_properties_add_group(p, key, label, OBS_GROUP_CHECKABLE, g);
+}
+
 obs_properties_t* properties(void*)
 {
     obs_properties_t* p = obs_properties_create();
     obs_properties_add_text(p, "channel", "Channel name", OBS_TEXT_DEFAULT);
     obs_properties_add_int(p, "width", "Width", 100, 4096, 1);
     obs_properties_add_int(p, "height", "Height", 100, 4096, 1);
+    addPercent(p, "opacity", "Overall opacity");
     obs_properties_add_font(p, "font", "Font");
-    obs_properties_add_color(p, "text_color", "Text color");
-    obs_properties_add_color_alpha(p, "bg_color", "Message background");
-    obs_properties_add_bool(p, "twitch_colors", "Use Twitch username colors");
-    obs_properties_add_bool(p, "shadow", "Text shadow");
     obs_properties_add_int(p, "pad", "Padding", 0, 32, 1);
     obs_properties_add_int(p, "gap", "Gap between messages", 0, 64, 1);
     obs_properties_add_int(p, "ttl", "Hide messages after seconds (0 = never)", 0, 3600, 1);
+
+    obs_properties_t* win = obs_properties_create();
+    obs_properties_add_color(win, "win_color", "Color");
+    addPercent(win, "win_opacity", "Opacity");
+    addPercent(win, "win_blur", "Blur behind window");
+    obs_properties_add_group(p, "grp_window", "Window background", OBS_GROUP_NORMAL, win);
+
+    obs_properties_t* msg = obs_properties_create();
+    obs_properties_add_color(msg, "bg_color", "Color");
+    addPercent(msg, "bg_opacity", "Opacity");
+    obs_properties_add_group(p, "grp_message", "Message background", OBS_GROUP_NORMAL, msg);
+
+    obs_properties_t* text = obs_properties_create();
+    obs_properties_add_color(text, "text_color", "Text color");
+    addPercent(text, "text_opacity", "Text opacity");
+    obs_properties_add_bool(text, "twitch_colors", "Use Twitch username colors");
+    addPercent(text, "user_opacity", "Username opacity");
+    addPercent(text, "emote_opacity", "Emote opacity");
+    obs_properties_add_group(p, "grp_text", "Text", OBS_GROUP_NORMAL, text);
+
+    obs_properties_t* shadow = obs_properties_create();
+    obs_properties_add_color(shadow, "shadow_color", "Color");
+    addPercent(shadow, "shadow_opacity", "Opacity");
+    obs_properties_add_group(p, "shadow", "Text shadow", OBS_GROUP_CHECKABLE, shadow);
+
+    addAnimation(p, "anim_in", "Animate new messages", true);
+    addAnimation(p, "anim_out", "Animate messages leaving", false);
+    obs_properties_add_bool(p, "anim_smooth", "Smoothly move other messages");
     return p;
 }
 
