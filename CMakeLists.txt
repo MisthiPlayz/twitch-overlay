@@ -21,6 +21,7 @@ add_library(${PROJECT_NAME} MODULE
   src/emotes.cpp
   src/font.cpp
   src/render.cpp
+  src/backdrop.cpp
 )
 
 target_compile_options(${PROJECT_NAME} PRIVATE -O2 -Wall -fvisibility=hidden)
