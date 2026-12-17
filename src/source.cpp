@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
@@ -186,14 +187,11 @@ Settings readSettings(obs_data_t* d)
     st.gap = clampInt(obs_data_get_int(d, "gap"), 0, 64);
     st.ttl = clampInt(obs_data_get_int(d, "ttl"), 0, 3600);
     st.twitchColors = obs_data_get_bool(d, "twitch_colors");
-    st.shadow = obs_data_get_bool(d, "shadow");
 
     st.textColor = rgbOf(d, "text_color");
     st.textAlpha = alphaOf(d, "text_opacity");
     st.userAlpha = alphaOf(d, "user_opacity");
     st.emoteAlpha = alphaOf(d, "emote_opacity");
-    st.shadowColor = rgbOf(d, "shadow_color");
-    st.shadowAlpha = alphaOf(d, "shadow_opacity");
     st.bg = (static_cast<uint32_t>(alphaOf(d, "bg_opacity")) << 24) | rgbOf(d, "bg_color");
     st.window = (static_cast<uint32_t>(alphaOf(d, "win_opacity")) << 24) | rgbOf(d, "win_color");
 
@@ -207,6 +205,18 @@ Settings readSettings(obs_data_t* d)
     s.animOut.type = clampInt(obs_data_get_int(d, "anim_out_type"), 0, 7);
     s.animOut.ms = clampInt(obs_data_get_int(d, "anim_out_ms"), 50, 3000);
     s.smooth = obs_data_get_bool(d, "anim_smooth");
+    if (obs_data_get_bool(d, "badges")) {
+        if (obs_data_get_bool(d, "badge_broadcaster"))
+            st.badges |= BadgeBroadcaster;
+        if (obs_data_get_bool(d, "badge_moderator"))
+            st.badges |= BadgeModerator;
+        if (obs_data_get_bool(d, "badge_vip"))
+            st.badges |= BadgeVip;
+        if (obs_data_get_bool(d, "badge_subscriber"))
+            st.badges |= BadgeSubscriber;
+        if (obs_data_get_bool(d, "badge_other"))
+            st.badges |= BadgeOther;
+    }
     s.seventv = obs_data_get_bool(d, "emotes_7tv");
     s.bttv = obs_data_get_bool(d, "emotes_bttv");
     s.ffz = obs_data_get_bool(d, "emotes_ffz");
@@ -232,6 +242,7 @@ private:
     void addMessage(ChatMsg&& m);
     bool expire(Clock::time_point now);
     void compose(Clock::time_point now);
+    bool stepAnims(Clock::time_point now);
     Pose poseOf(const Entry& e, Clock::time_point now, bool& busy) const;
     Clock::time_point wakeAt() const;
 
@@ -241,7 +252,8 @@ private:
     std::deque<ChatMsg> inbox_;
     Settings pending_;
     bool cfgDirty_ = false;
-    bool refresh_ = false;
+    bool refreshAll_ = false;
+    bool refreshPend_ = false;
     bool quit_ = false;
     std::atomic<bool> quitFlag_{false};
     std::vector<uint32_t> canvas_;
@@ -261,6 +273,8 @@ private:
     std::vector<Slot> layout_;
     bool animating_ = false;
     Clock::time_point lastCompose_{};
+    Clock::time_point animT0_ = Clock::now();
+    Clock::time_point animWake_ = Clock::time_point::max();
     std::string wantChannel_;
     Clock::time_point joinAt_ = Clock::time_point::max();
     IrcClient irc_;
@@ -276,10 +290,13 @@ private:
 Overlay::Overlay()
     : irc_([this](ChatMsg&& m) { push(std::move(m)); }, [this](const std::string& room) { emotes_.setRoom(room); })
 {
-    emotes_.setOnChange([this] {
+    emotes_.setOnChange([this](bool tables) {
         {
             std::lock_guard<std::mutex> lk(mx_);
-            refresh_ = true;
+            if (tables)
+                refreshAll_ = true;
+            else
+                refreshPend_ = true;
         }
         cv_.notify_one();
     });
@@ -338,7 +355,7 @@ void Overlay::push(ChatMsg&& m)
 
 Clock::time_point Overlay::wakeAt() const
 {
-    Clock::time_point t = joinAt_;
+    Clock::time_point t = std::min(joinAt_, animWake_);
     if (animating_)
         t = std::min(t, lastCompose_ + std::chrono::milliseconds(16));
     if (cur_.style.ttl > 0) {
@@ -396,7 +413,7 @@ bool Overlay::applyConfig(const Settings& s)
         if (fontReady_)
             emotes_.configure(lineHeightOf(font_), cacheDir_);
     }
-    emotes_.setProviders(s.seventv, s.bttv, s.ffz);
+    emotes_.setProviders(s.seventv, s.bttv, s.ffz, s.style.badges != 0);
     if (channelChanged) {
         emotes_.setRoom(std::string());
         hist_.clear();
@@ -528,11 +545,25 @@ void Overlay::compose(Clock::time_point now)
     canvasDirty_ = true;
 }
 
+bool Overlay::stepAnims(Clock::time_point now)
+{
+    animWake_ = Clock::time_point::max();
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - animT0_).count();
+    long long remain = LLONG_MAX;
+    bool changed = false;
+    for (Entry& e : hist_)
+        if (!e.bm.anims.empty() && advanceAnims(e.bm, ms, remain))
+            changed = true;
+    if (remain != LLONG_MAX)
+        animWake_ = now + std::chrono::milliseconds(remain);
+    return changed;
+}
+
 void Overlay::loop()
 {
     std::unique_lock<std::mutex> lk(mx_);
     for (;;) {
-        auto ready = [this] { return quit_ || cfgDirty_ || refresh_ || !inbox_.empty(); };
+        auto ready = [this] { return quit_ || cfgDirty_ || refreshAll_ || refreshPend_ || !inbox_.empty(); };
         Clock::time_point t = wakeAt();
         if (t == Clock::time_point::max())
             cv_.wait(lk, ready);
@@ -552,12 +583,15 @@ void Overlay::loop()
                 inbox_.clear();
             changed = true;
         }
-        if (refresh_) {
-            refresh_ = false;
+        if (refreshAll_ || refreshPend_) {
+            const bool all = refreshAll_;
+            refreshAll_ = false;
+            refreshPend_ = false;
             lk.unlock();
             if (fontReady_)
                 for (Entry& e : hist_)
-                    e.bm = rasterize(e.msg, cur_.style, font_, emotes_);
+                    if (all || e.bm.pending)
+                        e.bm = rasterize(e.msg, cur_.style, font_, emotes_);
             lk.lock();
             changed = true;
         }
@@ -584,6 +618,8 @@ void Overlay::loop()
         if (expire(now))
             changed = true;
         if (animating_)
+            changed = true;
+        if (stepAnims(now))
             changed = true;
         if (changed)
             compose(now);
@@ -661,9 +697,6 @@ void defaults(obs_data_t* d)
     obs_data_set_default_int(d, "user_opacity", 100);
     obs_data_set_default_int(d, "emote_opacity", 100);
     obs_data_set_default_bool(d, "twitch_colors", true);
-    obs_data_set_default_bool(d, "shadow", true);
-    obs_data_set_default_int(d, "shadow_color", 0xFF000000);
-    obs_data_set_default_int(d, "shadow_opacity", 60);
     obs_data_set_default_bool(d, "anim_in", true);
     obs_data_set_default_int(d, "anim_in_type", FxUp);
     obs_data_set_default_int(d, "anim_in_ms", 300);
@@ -671,6 +704,12 @@ void defaults(obs_data_t* d)
     obs_data_set_default_int(d, "anim_out_type", FxFade);
     obs_data_set_default_int(d, "anim_out_ms", 300);
     obs_data_set_default_bool(d, "anim_smooth", true);
+    obs_data_set_default_bool(d, "badges", true);
+    obs_data_set_default_bool(d, "badge_broadcaster", true);
+    obs_data_set_default_bool(d, "badge_moderator", true);
+    obs_data_set_default_bool(d, "badge_vip", true);
+    obs_data_set_default_bool(d, "badge_subscriber", true);
+    obs_data_set_default_bool(d, "badge_other", true);
     obs_data_set_default_bool(d, "emotes_7tv", true);
     obs_data_set_default_bool(d, "emotes_bttv", true);
     obs_data_set_default_bool(d, "emotes_ffz", true);
@@ -754,10 +793,13 @@ obs_properties_t* properties(void*)
     obs_properties_add_bool(emotes, "emotes_ffz", "FFZ emotes");
     obs_properties_add_group(p, "grp_emotes", "Third-party emotes", OBS_GROUP_NORMAL, emotes);
 
-    obs_properties_t* shadow = obs_properties_create();
-    obs_properties_add_color(shadow, "shadow_color", "Color");
-    addPercent(shadow, "shadow_opacity", "Opacity");
-    obs_properties_add_group(p, "shadow", "Text shadow", OBS_GROUP_CHECKABLE, shadow);
+    obs_properties_t* badges = obs_properties_create();
+    obs_properties_add_bool(badges, "badge_broadcaster", "Broadcaster");
+    obs_properties_add_bool(badges, "badge_moderator", "Moderator");
+    obs_properties_add_bool(badges, "badge_vip", "VIP");
+    obs_properties_add_bool(badges, "badge_subscriber", "Subscriber");
+    obs_properties_add_bool(badges, "badge_other", "Other (Prime, Turbo, Bits, Staff, ...)");
+    obs_properties_add_group(p, "badges", "Show Twitch badges", OBS_GROUP_CHECKABLE, badges);
 
     addAnimation(p, "anim_in", "Animate new messages", true);
     addAnimation(p, "anim_out", "Animate messages leaving", false);
