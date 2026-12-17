@@ -4,6 +4,7 @@
 #include "tls.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -365,8 +366,9 @@ private:
     const char* e_;
 };
 
-void collect(const Json* list, const char* nameKey, const char* prefix, bool skipModifiers,
-             std::unordered_map<std::string, std::string>& out)
+using Table = std::unordered_map<std::string, std::string>;
+
+void collect(const Json* list, const char* nameKey, const char* prefix, bool ffz, Table& out)
 {
     if (!list || list->t != Json::Arr)
         return;
@@ -375,20 +377,96 @@ void collect(const Json* list, const char* nameKey, const char* prefix, bool ski
         const Json* nv = e.get(nameKey);
         if (!idv || !nv)
             continue;
-        if (skipModifiers) {
+        std::string pre = prefix;
+        if (ffz) {
             const Json* mod = e.get("modifier");
             if (mod && mod->t == Json::Bool && mod->b)
                 continue;
+            const Json* an = e.get("animated");
+            if (an && an->t == Json::Obj)
+                pre = "ffza";
         }
         std::string id = idv->str();
         std::string name = nv->str();
         if (!safeId(id) || !validName(name))
             continue;
-        out.emplace(name, std::string(prefix) + ":" + id);
+        out.emplace(name, pre + ":" + id);
     }
 }
 
-bool decodePng(const std::vector<uint8_t>& data, int& w, int& h, std::vector<uint32_t>& px)
+bool safeBadgeId(const std::string& s)
+{
+    if (s.empty() || s.size() > 64)
+        return false;
+    for (char c : s)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-'))
+            return false;
+    return true;
+}
+
+bool validBadgeName(const std::string& s)
+{
+    if (s.empty() || s.size() > 96 || s.find('/') == std::string::npos)
+        return false;
+    for (char c : s)
+        if (c < 0x21 || c > 0x7E)
+            return false;
+    return true;
+}
+
+std::string badgeUuid(const std::string& url)
+{
+    static const std::string marker = "/badges/v1/";
+    size_t p = url.find(marker);
+    if (p == std::string::npos)
+        return std::string();
+    p += marker.size();
+    size_t e = url.find('/', p);
+    if (e == std::string::npos)
+        return std::string();
+    std::string id = url.substr(p, e - p);
+    return safeBadgeId(id) ? id : std::string();
+}
+
+void collectBadges(const Json& root, Table& out)
+{
+    const Json* sets = root.get("badge_sets");
+    if (!sets || sets->t != Json::Obj)
+        return;
+    for (size_t i = 0; i < sets->keys.size(); ++i) {
+        const Json* vers = sets->vals[i].get("versions");
+        if (!vers || vers->t != Json::Obj)
+            continue;
+        for (size_t j = 0; j < vers->keys.size(); ++j) {
+            const Json* url = vers->vals[j].get("image_url_1x");
+            if (!url || url->t != Json::Str)
+                continue;
+            std::string uuid = badgeUuid(url->s);
+            std::string name = sets->keys[i] + "/" + vers->keys[j];
+            if (uuid.empty() || !validBadgeName(name))
+                continue;
+            out.emplace(name, "tb:" + uuid);
+        }
+    }
+}
+
+constexpr size_t kMaxFrames = 300;
+constexpr size_t kFrameBudget = 96u << 20;
+
+struct Frames {
+    int w = 0;
+    int h = 0;
+    std::vector<std::vector<uint32_t>> px;
+    std::vector<int> delay;
+};
+
+size_t frameCap(int w, int h)
+{
+    size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+    return std::clamp<size_t>(kFrameBudget / std::max<size_t>(bytes, 1), 1, kMaxFrames);
+}
+
+bool decodePng(const std::vector<uint8_t>& data, Frames& out)
 {
     png_image im;
     std::memset(&im, 0, sizeof im);
@@ -400,9 +478,9 @@ bool decodePng(const std::vector<uint8_t>& data, int& w, int& h, std::vector<uin
         return false;
     }
     im.format = PNG_FORMAT_BGRA;
-    w = static_cast<int>(im.width);
-    h = static_cast<int>(im.height);
-    px.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+    out.w = static_cast<int>(im.width);
+    out.h = static_cast<int>(im.height);
+    std::vector<uint32_t> px(static_cast<size_t>(out.w) * static_cast<size_t>(out.h), 0);
     if (!png_image_finish_read(&im, nullptr, px.data(), 0, nullptr)) {
         png_image_free(&im);
         return false;
@@ -415,10 +493,12 @@ bool decodePng(const std::vector<uint8_t>& data, int& w, int& h, std::vector<uin
         uint32_t b = div255((p & 255) * a);
         p = (a << 24) | (r << 16) | (g << 8) | b;
     }
+    out.px.push_back(std::move(px));
+    out.delay.push_back(100);
     return true;
 }
 
-bool decodeWebp(const std::vector<uint8_t>& data, int& w, int& h, std::vector<uint32_t>& px)
+bool decodeWebp(const std::vector<uint8_t>& data, Frames& out)
 {
     WebPData wd;
     wd.bytes = data.data();
@@ -431,22 +511,355 @@ bool decodeWebp(const std::vector<uint8_t>& data, int& w, int& h, std::vector<ui
     WebPAnimDecoder* dec = WebPAnimDecoderNew(&wd, &opt);
     if (!dec)
         return false;
-    bool ok = false;
     WebPAnimInfo info;
-    if (WebPAnimDecoderGetInfo(dec, &info) && info.canvas_width > 0 && info.canvas_height > 0
-        && info.canvas_width <= 1024 && info.canvas_height <= 1024) {
+    if (!WebPAnimDecoderGetInfo(dec, &info) || info.canvas_width == 0 || info.canvas_height == 0
+        || info.canvas_width > 1024 || info.canvas_height > 1024) {
+        WebPAnimDecoderDelete(dec);
+        return false;
+    }
+    out.w = static_cast<int>(info.canvas_width);
+    out.h = static_cast<int>(info.canvas_height);
+    const size_t cap = frameCap(out.w, out.h);
+    const size_t count = static_cast<size_t>(out.w) * static_cast<size_t>(out.h);
+    int prev = 0;
+    while (out.px.size() < cap && WebPAnimDecoderHasMoreFrames(dec)) {
         uint8_t* buf = nullptr;
         int ts = 0;
-        if (WebPAnimDecoderGetNext(dec, &buf, &ts) && buf) {
-            w = static_cast<int>(info.canvas_width);
-            h = static_cast<int>(info.canvas_height);
-            px.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
-            std::memcpy(px.data(), buf, px.size() * sizeof(uint32_t));
-            ok = true;
-        }
+        if (!WebPAnimDecoderGetNext(dec, &buf, &ts) || !buf)
+            break;
+        std::vector<uint32_t> f(count);
+        std::memcpy(f.data(), buf, count * sizeof(uint32_t));
+        out.px.push_back(std::move(f));
+        out.delay.push_back(std::max(ts - prev, 10));
+        prev = ts;
     }
     WebPAnimDecoderDelete(dec);
-    return ok;
+    return !out.px.empty();
+}
+
+bool lzwDecode(const std::vector<uint8_t>& in, int minCode, size_t need, std::vector<uint8_t>& out)
+{
+    if (minCode < 2 || minCode > 11)
+        return false;
+    const int clear = 1 << minCode;
+    const int eoi = clear + 1;
+    std::vector<uint16_t> prefix(4096, 0);
+    std::vector<uint8_t> suffix(4096, 0);
+    std::vector<uint8_t> stack(4097);
+    int codeSize = minCode + 1;
+    int next = eoi + 1;
+    int prev = -1;
+    uint8_t first = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t ip = 0;
+    out.clear();
+    out.reserve(need);
+    while (out.size() < need) {
+        while (bits < codeSize && ip < in.size()) {
+            acc |= static_cast<uint32_t>(in[ip++]) << bits;
+            bits += 8;
+        }
+        if (bits < codeSize)
+            break;
+        const int code = static_cast<int>(acc & ((1u << codeSize) - 1));
+        acc >>= codeSize;
+        bits -= codeSize;
+        if (code == clear) {
+            codeSize = minCode + 1;
+            next = eoi + 1;
+            prev = -1;
+            continue;
+        }
+        if (code == eoi)
+            break;
+        if (prev < 0) {
+            if (code >= clear)
+                return false;
+            out.push_back(static_cast<uint8_t>(code));
+            first = static_cast<uint8_t>(code);
+            prev = code;
+            continue;
+        }
+        int cur = code;
+        int sp = 0;
+        if (code >= next) {
+            if (code > next)
+                return false;
+            stack[static_cast<size_t>(sp++)] = first;
+            cur = prev;
+        }
+        while (cur >= clear) {
+            if (cur >= next || sp >= 4096)
+                return false;
+            stack[static_cast<size_t>(sp++)] = suffix[static_cast<size_t>(cur)];
+            cur = prefix[static_cast<size_t>(cur)];
+        }
+        first = static_cast<uint8_t>(cur);
+        out.push_back(first);
+        while (sp > 0 && out.size() < need)
+            out.push_back(stack[static_cast<size_t>(--sp)]);
+        if (next < 4096) {
+            prefix[static_cast<size_t>(next)] = static_cast<uint16_t>(prev);
+            suffix[static_cast<size_t>(next)] = first;
+            ++next;
+            if (next == (1 << codeSize) && codeSize < 12)
+                ++codeSize;
+        }
+        prev = code;
+    }
+    out.resize(need, 0);
+    return true;
+}
+
+bool decodeGif(const std::vector<uint8_t>& d, Frames& out)
+{
+    const size_t n = d.size();
+    if (n < 13 || (std::memcmp(d.data(), "GIF87a", 6) != 0 && std::memcmp(d.data(), "GIF89a", 6) != 0))
+        return false;
+    const int W = d[6] | (d[7] << 8);
+    const int H = d[8] | (d[9] << 8);
+    if (W <= 0 || H <= 0 || W > 1024 || H > 1024)
+        return false;
+    const size_t cap = frameCap(W, H);
+    const uint8_t gflags = d[10];
+    size_t pos = 13;
+    auto readPalette = [&](size_t count, std::vector<uint32_t>& pal) {
+        if (pos + count * 3 > n)
+            return false;
+        pal.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            pal[i] = 0xFF000000u | (static_cast<uint32_t>(d[pos]) << 16) | (static_cast<uint32_t>(d[pos + 1]) << 8)
+                | d[pos + 2];
+            pos += 3;
+        }
+        return true;
+    };
+    std::vector<uint32_t> gct;
+    if ((gflags & 0x80) && !readPalette(static_cast<size_t>(2) << (gflags & 7), gct))
+        return false;
+
+    out.w = W;
+    out.h = H;
+    std::vector<uint32_t> canvas(static_cast<size_t>(W) * static_cast<size_t>(H), 0);
+    std::vector<uint32_t> saved;
+    int disposal = 0;
+    int transparent = -1;
+    int delay = 10;
+    int prevDisposal = 0;
+    int px0 = 0;
+    int py0 = 0;
+    int pw = 0;
+    int ph = 0;
+
+    while (pos < n && out.px.size() < cap) {
+        const uint8_t b = d[pos++];
+        if (b == 0x3B)
+            break;
+        if (b == 0x21) {
+            if (pos >= n)
+                break;
+            const uint8_t label = d[pos++];
+            if (label == 0xF9 && pos + 5 < n && d[pos] == 4) {
+                const uint8_t packed = d[pos + 1];
+                delay = d[pos + 2] | (d[pos + 3] << 8);
+                disposal = (packed >> 2) & 7;
+                transparent = (packed & 1) ? d[pos + 4] : -1;
+            }
+            while (pos < n) {
+                const uint8_t sz = d[pos++];
+                if (!sz)
+                    break;
+                pos += sz;
+            }
+            continue;
+        }
+        if (b != 0x2C)
+            break;
+        if (pos + 9 > n)
+            break;
+        const int l = d[pos] | (d[pos + 1] << 8);
+        const int t = d[pos + 2] | (d[pos + 3] << 8);
+        const int w = d[pos + 4] | (d[pos + 5] << 8);
+        const int h = d[pos + 6] | (d[pos + 7] << 8);
+        const uint8_t packed = d[pos + 8];
+        pos += 9;
+        std::vector<uint32_t> lct;
+        if ((packed & 0x80) && !readPalette(static_cast<size_t>(2) << (packed & 7), lct))
+            break;
+        const std::vector<uint32_t>& pal = (packed & 0x80) ? lct : gct;
+        if (pos >= n)
+            break;
+        const int minCode = d[pos++];
+        std::vector<uint8_t> lz;
+        while (pos < n) {
+            const uint8_t sz = d[pos++];
+            if (!sz)
+                break;
+            if (pos + sz > n)
+                break;
+            lz.insert(lz.end(), d.begin() + static_cast<long>(pos), d.begin() + static_cast<long>(pos + sz));
+            pos += sz;
+        }
+        if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || pal.empty())
+            break;
+        std::vector<uint8_t> idx;
+        if (!lzwDecode(lz, minCode, static_cast<size_t>(w) * static_cast<size_t>(h), idx))
+            break;
+
+        if (prevDisposal == 2) {
+            for (int y = py0; y < std::min(H, py0 + ph); ++y)
+                for (int x = px0; x < std::min(W, px0 + pw); ++x)
+                    canvas[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] = 0;
+        } else if (prevDisposal == 3 && !saved.empty()) {
+            canvas = saved;
+        }
+        if (disposal == 3)
+            saved = canvas;
+
+        const bool interlaced = (packed & 0x40) != 0;
+        int row = 0;
+        int pass = 0;
+        for (int r = 0; r < h; ++r) {
+            int y;
+            if (!interlaced) {
+                y = r;
+            } else {
+                static const int start[4] = {0, 4, 2, 1};
+                static const int step[4] = {8, 8, 4, 2};
+                while (pass < 4 && start[pass] + row * step[pass] >= h) {
+                    ++pass;
+                    row = 0;
+                }
+                if (pass >= 4)
+                    break;
+                y = start[pass] + row * step[pass];
+                ++row;
+            }
+            const int cy = t + y;
+            if (cy < 0 || cy >= H)
+                continue;
+            for (int x = 0; x < w; ++x) {
+                const int cx = l + x;
+                if (cx < 0 || cx >= W)
+                    continue;
+                const uint8_t ci = idx[static_cast<size_t>(r) * static_cast<size_t>(w) + static_cast<size_t>(x)];
+                if (ci == transparent || ci >= pal.size())
+                    continue;
+                canvas[static_cast<size_t>(cy) * static_cast<size_t>(W) + static_cast<size_t>(cx)] = pal[ci];
+            }
+        }
+        out.px.push_back(canvas);
+        out.delay.push_back(delay <= 1 ? 100 : delay * 10);
+        prevDisposal = disposal;
+        px0 = l;
+        py0 = t;
+        pw = w;
+        ph = h;
+        disposal = 0;
+        transparent = -1;
+        delay = 10;
+    }
+    return !out.px.empty();
+}
+
+bool buildImage(const std::vector<uint8_t>& data, int dh, EmoteImg& out)
+{
+    Frames fr;
+    bool ok = false;
+    if (data.size() >= 12 && std::memcmp(data.data(), "RIFF", 4) == 0 && std::memcmp(data.data() + 8, "WEBP", 4) == 0)
+        ok = decodeWebp(data, fr);
+    else if (data.size() >= 6 && std::memcmp(data.data(), "GIF8", 4) == 0)
+        ok = decodeGif(data, fr);
+    else if (data.size() >= 8 && std::memcmp(data.data(), "\x89PNG", 4) == 0)
+        ok = decodePng(data, fr);
+    if (!ok || fr.w <= 0 || fr.h <= 0 || fr.px.empty() || dh <= 0)
+        return false;
+
+    const int sw = fr.w;
+    const int sh = fr.h;
+    const int dw = std::max(1, std::min(dh * 4, (sw * dh + sh / 2) / sh));
+    out.w = dw;
+    out.h = dh;
+    out.frames.clear();
+    out.ends.clear();
+    for (size_t i = 0; i < fr.px.size(); ++i) {
+        std::vector<uint32_t> px;
+        if (dw == sw && dh == sh)
+            px = std::move(fr.px[i]);
+        else
+            resizePremultiplied(fr.px[i].data(), sw, sh, dw, dh, px);
+        if (i == 0)
+            out.px = std::move(px);
+        else
+            out.frames.push_back(std::move(px));
+    }
+    if (fr.px.size() > 1) {
+        long long total = 0;
+        for (int dl : fr.delay) {
+            total += std::max(dl, 10);
+            out.ends.push_back(total);
+        }
+    }
+    return true;
+}
+
+struct Target {
+    std::string file;
+    std::vector<std::pair<std::string, std::string>> urls;
+};
+
+bool makeTarget(const std::string& id, int height, int badge, const char* scale, const std::string& dir, Target& t)
+{
+    const size_t colon = id.find(':');
+    if (colon == std::string::npos) {
+        if (!safeId(id))
+            return false;
+        t.file = dir + "/tw_" + id + "_" + scale + ".img";
+        t.urls.push_back({"static-cdn.jtvnw.net", "/emoticons/v2/" + id + "/animated/dark/" + scale});
+        t.urls.push_back({"static-cdn.jtvnw.net", "/emoticons/v2/" + id + "/static/dark/" + scale});
+        return true;
+    }
+    const std::string prov = id.substr(0, colon);
+    const std::string key = id.substr(colon + 1);
+    if (prov == "tb") {
+        if (!safeBadgeId(key))
+            return false;
+        const int n = badge <= 18 ? 1 : (badge <= 36 ? 2 : 3);
+        t.file = dir + "/tb_" + key + "_" + std::to_string(n) + ".img";
+        for (int k = n; k >= 1; --k)
+            t.urls.push_back({"static-cdn.jtvnw.net", "/badges/v1/" + key + "/" + std::to_string(k)});
+        return true;
+    }
+    if (!safeId(key))
+        return false;
+    if (prov == "7tv") {
+        const int n = height <= 28 ? 1 : (height <= 56 ? 2 : (height <= 96 ? 3 : 4));
+        t.file = dir + "/7tv_" + key + "_" + std::to_string(n) + "x.img";
+        for (int k = n; k >= 1; --k)
+            t.urls.push_back({"cdn.7tv.app", "/emote/" + key + "/" + std::to_string(k) + "x.webp"});
+        return true;
+    }
+    if (prov == "bttv") {
+        const int n = height <= 28 ? 1 : (height <= 56 ? 2 : 3);
+        t.file = dir + "/bttv_" + key + "_" + std::to_string(n) + "x.img";
+        for (int k = n; k >= 1; --k)
+            t.urls.push_back({"cdn.betterttv.net", "/emote/" + key + "/" + std::to_string(k) + "x.webp"});
+        return true;
+    }
+    if (prov == "ffz" || prov == "ffza") {
+        const int n = height <= 28 ? 1 : (height <= 56 ? 2 : 4);
+        t.file = dir + "/" + prov + "_" + key + "_" + std::to_string(n) + ".img";
+        if (prov == "ffza")
+            for (int k : {4, 2, 1})
+                if (k <= n)
+                    t.urls.push_back({"cdn.frankerfacez.com", "/emote/" + key + "/animated/" + std::to_string(k) + ".webp"});
+        for (int k : {4, 2, 1})
+            if (k <= n)
+                t.urls.push_back({"cdn.frankerfacez.com", "/emote/" + key + "/" + std::to_string(k)});
+        return true;
+    }
+    return false;
 }
 
 }
@@ -577,9 +990,10 @@ int HttpPool::readResponse(TlsSocket& sock, size_t limit, std::vector<uint8_t>& 
     return status;
 }
 
-EmoteStore::EmoteStore() : http_(std::make_unique<HttpPool>(&quit_))
+EmoteStore::EmoteStore()
 {
     th_ = std::thread([this] { loader(); });
+    fth_ = std::thread([this] { fetcher(); });
 }
 
 EmoteStore::~EmoteStore()
@@ -594,27 +1008,62 @@ void EmoteStore::stop()
         std::lock_guard<std::mutex> lk(mx_);
         stop_ = true;
     }
+    {
+        std::lock_guard<std::mutex> lk(cmx_);
+    }
     cv_.notify_all();
+    fcv_.notify_all();
     if (th_.joinable())
         th_.join();
+    if (fth_.joinable())
+        fth_.join();
 }
 
 void EmoteStore::configure(int height, const std::string& dir)
 {
-    height_ = std::max(1, height);
-    scale_ = height_ <= 28 ? "1.0" : (height_ <= 56 ? "2.0" : "3.0");
-    dir_ = dir;
+    std::lock_guard<std::mutex> lk(cmx_);
+    cfg_.height = std::max(1, height);
+    cfg_.badge = std::max(8, (cfg_.height * 4 + 3) / 5);
+    badgeH_ = cfg_.badge;
+    cfg_.scale = cfg_.height <= 28 ? "1.0" : (cfg_.height <= 56 ? "2.0" : "3.0");
+    cfg_.dir = dir;
+    ++cfg_.gen;
     cache_.clear();
     failed_.clear();
+    pending_.clear();
+    queue_.clear();
 }
 
-void EmoteStore::setProviders(bool seventv, bool bttv, bool ffz)
+void EmoteStore::updateFlags()
+{
+    bool a = false;
+    for (int p = 0; p < kBadges; ++p)
+        if (on_[p] && (!tabs_[p][0].empty() || !tabs_[p][1].empty()))
+            a = true;
+    any_ = a;
+    anyBadge_ = on_[kBadges] && (!tabs_[kBadges][0].empty() || !tabs_[kBadges][1].empty());
+}
+
+void EmoteStore::notify(bool tables)
+{
+    std::function<void(bool)> cb;
+    {
+        std::lock_guard<std::mutex> lk(mx_);
+        cb = onChange_;
+    }
+    if (cb)
+        cb(tables);
+}
+
+void EmoteStore::setProviders(bool seventv, bool bttv, bool ffz, bool badges)
 {
     {
         std::lock_guard<std::mutex> lk(mx_);
         on_[kSeventv] = seventv;
         on_[kBttv] = bttv;
         on_[kFfz] = ffz;
+        on_[kBadges] = badges;
+        updateFlags();
     }
     cv_.notify_all();
 }
@@ -632,11 +1081,12 @@ void EmoteStore::setRoom(const std::string& room)
             loaded_[p][1].clear();
             retry_[p][1] = Clock::time_point();
         }
+        updateFlags();
     }
     cv_.notify_all();
 }
 
-void EmoteStore::setOnChange(std::function<void()> cb)
+void EmoteStore::setOnChange(std::function<void(bool)> cb)
 {
     std::lock_guard<std::mutex> lk(mx_);
     onChange_ = std::move(cb);
@@ -644,13 +1094,14 @@ void EmoteStore::setOnChange(std::function<void()> cb)
 
 void EmoteStore::trim()
 {
+    std::lock_guard<std::mutex> lk(cmx_);
     if (cache_.size() > 512)
         cache_.clear();
 }
 
 bool EmoteStore::lookup(const std::u32string& name, std::string& id)
 {
-    if (name.empty() || name.size() > 64)
+    if (!any_.load(std::memory_order_relaxed) || name.empty() || name.size() > 64)
         return false;
     std::string key;
     key.reserve(name.size());
@@ -661,7 +1112,7 @@ bool EmoteStore::lookup(const std::u32string& name, std::string& id)
     }
     std::lock_guard<std::mutex> lk(mx_);
     for (int scope = 1; scope >= 0; --scope) {
-        for (int p = 0; p < kProviders; ++p) {
+        for (int p = 0; p < kBadges; ++p) {
             if (!on_[p])
                 continue;
             const Table& t = tabs_[p][scope];
@@ -670,6 +1121,24 @@ bool EmoteStore::lookup(const std::u32string& name, std::string& id)
                 id = it->second;
                 return true;
             }
+        }
+    }
+    return false;
+}
+
+bool EmoteStore::lookupBadge(const std::string& badge, std::string& id)
+{
+    if (!anyBadge_.load(std::memory_order_relaxed))
+        return false;
+    std::lock_guard<std::mutex> lk(mx_);
+    if (!on_[kBadges])
+        return false;
+    for (int scope = 1; scope >= 0; --scope) {
+        const Table& t = tabs_[kBadges][scope];
+        auto it = t.find(badge);
+        if (it != t.end()) {
+            id = it->second;
+            return true;
         }
     }
     return false;
@@ -730,11 +1199,12 @@ void EmoteStore::loader()
         const bool any = !table.empty();
         tabs_[job.provider][scope] = std::move(table);
         loaded_[job.provider][scope] = job.channel ? job.room : std::string("g");
-        std::function<void()> cb = onChange_;
-        lk.unlock();
-        if (any && cb)
-            cb();
-        lk.lock();
+        updateFlags();
+        if (any) {
+            lk.unlock();
+            notify(true);
+            lk.lock();
+        }
     }
 }
 
@@ -748,9 +1218,12 @@ bool EmoteStore::loadTable(HttpPool& http, const Job& job, Table& out)
     } else if (job.provider == kBttv) {
         host = "api.betterttv.net";
         path = job.channel ? "/3/cached/users/twitch/" + job.room : std::string("/3/cached/emotes/global");
-    } else {
+    } else if (job.provider == kFfz) {
         host = "api.frankerfacez.com";
         path = job.channel ? "/v1/room/id/" + job.room : std::string("/v1/set/global");
+    } else {
+        host = "badges.twitch.tv";
+        path = job.channel ? "/v1/badges/channels/" + job.room + "/display" : std::string("/v1/badges/global/display");
     }
 
     std::vector<uint8_t> body;
@@ -782,7 +1255,7 @@ bool EmoteStore::loadTable(HttpPool& http, const Job& job, Table& out)
         } else {
             collect(&root, "code", "bttv", false, out);
         }
-    } else {
+    } else if (job.provider == kFfz) {
         const Json* sets = root.get("sets");
         if (sets && sets->t == Json::Obj) {
             std::vector<std::string> allowed;
@@ -800,103 +1273,84 @@ bool EmoteStore::loadTable(HttpPool& http, const Job& job, Table& out)
                 collect(sets->vals[i].get("emoticons"), "name", "ffz", true, out);
             }
         }
+    } else {
+        collectBadges(root, out);
     }
     return true;
 }
 
-bool EmoteStore::target(const std::string& id, Target& t) const
+Fetch EmoteStore::get(const std::string& id, Image& out)
 {
-    const size_t colon = id.find(':');
-    if (colon == std::string::npos) {
-        if (!safeId(id))
-            return false;
-        t.file = dir_ + "/" + id + "_" + scale_ + ".png";
-        t.urls.push_back({"static-cdn.jtvnw.net", "/emoticons/v2/" + id + "/static/dark/" + scale_});
-        return true;
+    std::lock_guard<std::mutex> lk(cmx_);
+    auto it = cache_.find(id);
+    if (it != cache_.end()) {
+        out = it->second;
+        return Fetch::Ready;
     }
-    const std::string prov = id.substr(0, colon);
-    const std::string key = id.substr(colon + 1);
-    if (!safeId(key))
-        return false;
-    if (prov == "7tv") {
-        const int n = height_ <= 28 ? 1 : (height_ <= 56 ? 2 : (height_ <= 96 ? 3 : 4));
-        t.file = dir_ + "/7tv_" + key + "_" + std::to_string(n) + "x.img";
-        for (int k = n; k >= 1; --k)
-            t.urls.push_back({"cdn.7tv.app", "/emote/" + key + "/" + std::to_string(k) + "x.webp"});
-        return true;
+    auto f = failed_.find(id);
+    if (f != failed_.end()) {
+        if (Clock::now() < f->second)
+            return Fetch::Failed;
+        failed_.erase(f);
     }
-    if (prov == "bttv") {
-        const int n = height_ <= 28 ? 1 : (height_ <= 56 ? 2 : 3);
-        t.file = dir_ + "/bttv_" + key + "_" + std::to_string(n) + "x.img";
-        for (int k = n; k >= 1; --k)
-            t.urls.push_back({"cdn.betterttv.net", "/emote/" + key + "/" + std::to_string(k) + "x.webp"});
-        return true;
-    }
-    if (prov == "ffz") {
-        const int n = height_ <= 28 ? 1 : (height_ <= 56 ? 2 : 4);
-        t.file = dir_ + "/ffz_" + key + "_" + std::to_string(n) + ".img";
-        for (int k : {4, 2, 1})
-            if (k <= n)
-                t.urls.push_back({"cdn.frankerfacez.com", "/emote/" + key + "/" + std::to_string(k)});
-        return true;
-    }
-    return false;
+    if (pending_.count(id))
+        return Fetch::Pending;
+    if (cfg_.height <= 0 || queue_.size() >= 512)
+        return Fetch::Failed;
+    pending_.insert(id);
+    queue_.push_back(id);
+    fcv_.notify_one();
+    return Fetch::Pending;
 }
 
-const EmoteImg* EmoteStore::get(const std::string& id)
+void EmoteStore::fetcher()
 {
-    auto it = cache_.find(id);
-    if (it != cache_.end())
-        return &it->second;
-    auto now = Clock::now();
-    auto f = failed_.find(id);
-    if (f != failed_.end() && now < f->second)
-        return nullptr;
+    HttpPool http(&quit_);
+    std::unique_lock<std::mutex> lk(cmx_);
+    for (;;) {
+        fcv_.wait(lk, [this] { return quit_.load() || !queue_.empty(); });
+        if (quit_)
+            return;
+        std::string id = std::move(queue_.front());
+        queue_.pop_front();
+        const Cfg cfg = cfg_;
+        lk.unlock();
 
-    Target t;
-    std::vector<uint8_t> data;
-    EmoteImg img;
-    bool ok = false;
-    if (target(id, t)) {
-        ok = readFile(t.file, data) && build(data, img);
-        if (!ok) {
-            for (const auto& u : t.urls) {
-                data.clear();
-                if (http_->get(u.first, u.second, "image/*", 4u << 20, data) == 200 && build(data, img)) {
-                    writeFile(t.file, data);
-                    ok = true;
-                    break;
+        Image result;
+        Target t;
+        if (makeTarget(id, cfg.height, cfg.badge, cfg.scale, cfg.dir, t)) {
+            const int dh = id.compare(0, 3, "tb:") == 0 ? cfg.badge : cfg.height;
+            std::vector<uint8_t> data;
+            EmoteImg img;
+            bool ok = readFile(t.file, data) && buildImage(data, dh, img);
+            if (!ok) {
+                for (const auto& u : t.urls) {
+                    if (quit_)
+                        break;
+                    data.clear();
+                    if (http.get(u.first, u.second, "image/*", 4u << 20, data) == 200 && buildImage(data, dh, img)) {
+                        writeFile(t.file, data);
+                        ok = true;
+                        break;
+                    }
                 }
             }
+            if (ok)
+                result = std::make_shared<const EmoteImg>(std::move(img));
         }
-    }
-    if (!ok) {
-        failed_[id] = now + std::chrono::seconds(30);
-        return nullptr;
-    }
-    return &cache_.emplace(id, std::move(img)).first->second;
-}
 
-bool EmoteStore::build(const std::vector<uint8_t>& data, EmoteImg& out) const
-{
-    int sw = 0;
-    int sh = 0;
-    std::vector<uint32_t> src;
-    bool ok = false;
-    if (data.size() >= 12 && std::memcmp(data.data(), "RIFF", 4) == 0 && std::memcmp(data.data() + 8, "WEBP", 4) == 0)
-        ok = decodeWebp(data, sw, sh, src);
-    else if (data.size() >= 8 && std::memcmp(data.data(), "\x89PNG", 4) == 0)
-        ok = decodePng(data, sw, sh, src);
-    if (!ok || sw <= 0 || sh <= 0)
-        return false;
-
-    const int dh = height_;
-    const int dw = std::max(1, std::min(dh * 4, (sw * dh + sh / 2) / sh));
-    out.w = dw;
-    out.h = dh;
-    if (dw == sw && dh == sh)
-        out.px = std::move(src);
-    else
-        resizePremultiplied(src.data(), sw, sh, dw, dh, out.px);
-    return true;
+        lk.lock();
+        if (quit_)
+            return;
+        if (cfg.gen != cfg_.gen)
+            continue;
+        pending_.erase(id);
+        if (result)
+            cache_[id] = std::move(result);
+        else
+            failed_[id] = Clock::now() + std::chrono::seconds(30);
+        lk.unlock();
+        notify(false);
+        lk.lock();
+    }
 }
