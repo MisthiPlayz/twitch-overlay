@@ -14,8 +14,9 @@ class TlsSocket;
 class IrcClient {
 public:
     using Sink = std::function<void(ChatMsg&&)>;
+    using RoomSink = std::function<void(const std::string&)>;
 
-    explicit IrcClient(Sink sink);
+    IrcClient(Sink sink, RoomSink room);
     ~IrcClient();
     IrcClient(const IrcClient&) = delete;
     IrcClient& operator=(const IrcClient&) = delete;
@@ -31,5 +32,6 @@ private:
     void onChat(std::string_view tags, std::string_view prefix, std::string_view rest, bool notice);
 
     Sink sink_;
+    RoomSink room_;
     std::unique_ptr<Session> session_;
 };
