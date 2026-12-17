@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -74,7 +76,7 @@ uint32_t readable(uint32_t rgb)
     return (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
 }
 
-void drawGlyph(Bitmap& bm, const Glyph& g, int ox, int oy, uint32_t rgb, uint32_t scale)
+void drawGlyph(Bitmap& bm, const Glyph& g, int ox, int oy, uint32_t rgb, uint32_t scale, bool silhouette)
 {
     int gx = ox + g.left;
     int gy = oy - g.top;
@@ -82,8 +84,30 @@ void drawGlyph(Bitmap& bm, const Glyph& g, int ox, int oy, uint32_t rgb, uint32_
         int y = gy + row;
         if (y < 0 || y >= bm.h)
             continue;
-        const uint8_t* src = g.a.data() + static_cast<size_t>(row) * static_cast<size_t>(g.w);
         uint32_t* dst = bm.px.data() + static_cast<size_t>(y) * static_cast<size_t>(bm.w);
+        if (g.color) {
+            const uint32_t* src = g.px.data() + static_cast<size_t>(row) * static_cast<size_t>(g.w);
+            for (int col = 0; col < g.w; ++col) {
+                int x = gx + col;
+                if (x < 0 || x >= bm.w)
+                    continue;
+                uint32_t s = src[col];
+                if (silhouette) {
+                    uint32_t c = div255((s >> 24) * scale);
+                    if (!c)
+                        continue;
+                    over(dst[x], premulColor(rgb, c));
+                } else {
+                    if (!(s >> 24))
+                        continue;
+                    if (scale != 255)
+                        s = scalePx(s, scale);
+                    over(dst[x], s);
+                }
+            }
+            continue;
+        }
+        const uint8_t* src = g.a.data() + static_cast<size_t>(row) * static_cast<size_t>(g.w);
         for (int col = 0; col < g.w; ++col) {
             int x = gx + col;
             if (x < 0 || x >= bm.w)
@@ -118,7 +142,7 @@ void drawEmote(Bitmap& bm, const EmoteImg& e, int x, int y, uint32_t alpha)
 
 struct Item {
     enum Kind { Word, Emote, Space } kind = Word;
-    std::u32string text;
+    std::vector<const Glyph*> glyphs;
     const EmoteImg* img = nullptr;
     int w = 0;
     uint32_t color = 0;
@@ -131,15 +155,63 @@ struct Placed {
     int line;
 };
 
-Item makeWord(Font& font, std::u32string s, uint32_t color, uint32_t alpha)
+void appendCluster(Font& font, const std::u32string& seq, std::vector<const Glyph*>& out)
+{
+    if (const Glyph* g = font.emoji(seq)) {
+        out.push_back(g);
+        return;
+    }
+    if (seq.find(char32_t(0x200D)) != std::u32string::npos) {
+        size_t start = 0;
+        for (;;) {
+            size_t z = seq.find(char32_t(0x200D), start);
+            size_t end = z == std::u32string::npos ? seq.size() : z;
+            if (end > start)
+                appendCluster(font, seq.substr(start, end - start), out);
+            if (z == std::u32string::npos)
+                break;
+            start = z + 1;
+        }
+        return;
+    }
+    for (char32_t c : seq) {
+        if (c == 0xFE0F || c == 0xFE0E || (c >= 0xE0020 && c <= 0xE007F))
+            continue;
+        if (c > 0x7F) {
+            if (const Glyph* g = font.emoji(std::u32string(1, c))) {
+                out.push_back(g);
+                continue;
+            }
+        }
+        out.push_back(&font.glyph(c));
+    }
+}
+
+void appendGlyphs(Font& font, const std::u32string& s, std::vector<const Glyph*>& out)
+{
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t len = emojiLength(s, i);
+        if (len > 0) {
+            appendCluster(font, s.substr(i, len), out);
+            i += len;
+            continue;
+        }
+        out.push_back(&font.glyph(s[i]));
+        ++i;
+    }
+}
+
+Item makeWord(Font& font, const std::u32string& s, uint32_t color, uint32_t alpha)
 {
     Item it;
     it.kind = Item::Word;
     it.color = color;
     it.alpha = alpha;
-    for (char32_t c : s)
-        it.w += font.glyph(c).adv;
-    it.text = std::move(s);
+    it.glyphs.reserve(s.size());
+    appendGlyphs(font, s, it.glyphs);
+    for (const Glyph* g : it.glyphs)
+        it.w += g->adv;
     return it;
 }
 
@@ -173,7 +245,7 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
         std::u32string head = m.user;
         if (!m.action)
             head += U':';
-        items.push_back(makeWord(font, std::move(head), userRgb, userA));
+        items.push_back(makeWord(font, head, userRgb, userA));
         Item sp;
         sp.kind = Item::Space;
         sp.w = spaceW;
@@ -184,10 +256,23 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
     const size_t n = text.size();
     std::u32string word;
     auto flush = [&]() {
-        if (!word.empty()) {
-            items.push_back(makeWord(font, std::move(word), bodyRgb, textA));
-            word.clear();
+        if (word.empty())
+            return;
+        std::string key;
+        if (!m.system && emotes.lookup(word, key)) {
+            if (const EmoteImg* img = emotes.get(key)) {
+                Item e;
+                e.kind = Item::Emote;
+                e.img = img;
+                e.w = img->w;
+                e.alpha = emoteA;
+                items.push_back(std::move(e));
+                word.clear();
+                return;
+            }
         }
+        items.push_back(makeWord(font, word, bodyRgb, textA));
+        word.clear();
     };
     size_t ei = 0;
     size_t i = 0;
@@ -249,11 +334,11 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
                 x = 0;
             }
             size_t start = 0;
-            while (start < it.text.size()) {
+            while (start < it.glyphs.size()) {
                 int w = 0;
                 size_t k = start;
-                while (k < it.text.size()) {
-                    int a = font.glyph(it.text[k]).adv;
+                while (k < it.glyphs.size()) {
+                    int a = it.glyphs[k]->adv;
                     if (w + a > maxW && k > start)
                         break;
                     w += a;
@@ -261,7 +346,7 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
                 }
                 Item part;
                 part.kind = Item::Word;
-                part.text = it.text.substr(start, k - start);
+                part.glyphs.assign(it.glyphs.begin() + static_cast<long>(start), it.glyphs.begin() + static_cast<long>(k));
                 part.w = w;
                 part.color = it.color;
                 part.alpha = it.alpha;
@@ -269,7 +354,7 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
                 right = std::max(right, w);
                 x = w;
                 start = k;
-                if (start < it.text.size()) {
+                if (start < it.glyphs.size()) {
                     ++line;
                     x = 0;
                 }
@@ -301,10 +386,9 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
             int px = st.pad + p.x;
             int base = vpad + p.line * lh + font.ascent() + 1;
             const uint32_t sa = div255(shadowA * p.it.alpha);
-            for (char32_t c : p.it.text) {
-                const Glyph& g = font.glyph(c);
-                drawGlyph(out, g, px + 1, base + 1, st.shadowColor, sa);
-                px += g.adv;
+            for (const Glyph* g : p.it.glyphs) {
+                drawGlyph(out, *g, px + 1, base + 1, st.shadowColor, sa, true);
+                px += g->adv;
             }
         }
     }
@@ -316,10 +400,9 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
             continue;
         }
         int base = top + font.ascent() + 1;
-        for (char32_t c : p.it.text) {
-            const Glyph& g = font.glyph(c);
-            drawGlyph(out, g, px, base, p.it.color, p.it.alpha);
-            px += g.adv;
+        for (const Glyph* g : p.it.glyphs) {
+            drawGlyph(out, *g, px, base, p.it.color, p.it.alpha, false);
+            px += g->adv;
         }
     }
     return out;
