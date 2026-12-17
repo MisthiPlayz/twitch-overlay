@@ -225,13 +225,16 @@ ChatMsg userMsg(std::string_view tags, std::string_view prefix, std::string_view
         m.action = true;
     }
     m.text = decode(text);
+    std::string_view room = tagValue(tags, "room-id");
+    if (validId(room))
+        m.roomId = std::string(room);
     parseEmotes(tagValue(tags, "emotes"), m.text.size(), m.emotes);
     return m;
 }
 
 }
 
-IrcClient::IrcClient(Sink sink) : sink_(std::move(sink)) {}
+IrcClient::IrcClient(Sink sink, RoomSink room) : sink_(std::move(sink)), room_(std::move(room)) {}
 
 IrcClient::~IrcClient()
 {
@@ -371,6 +374,11 @@ bool IrcClient::handle(TlsSocket& sock, std::string_view line)
         onChat(tags, prefix, rest, false);
     else if (cmd == "USERNOTICE")
         onChat(tags, prefix, rest, true);
+    else if (cmd == "ROOMSTATE") {
+        std::string_view room = tagValue(tags, "room-id");
+        if (room_ && validId(room))
+            room_(std::string(room));
+    }
     return true;
 }
 
