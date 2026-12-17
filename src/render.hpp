@@ -7,6 +7,14 @@
 #include <cstdint>
 #include <vector>
 
+enum BadgeBit : uint32_t {
+    BadgeBroadcaster = 1,
+    BadgeModerator = 2,
+    BadgeVip = 4,
+    BadgeSubscriber = 8,
+    BadgeOther = 16,
+};
+
 struct Style {
     int width = 480;
     int height = 720;
@@ -14,21 +22,30 @@ struct Style {
     int gap = 4;
     int ttl = 0;
     bool twitchColors = true;
-    bool shadow = true;
     uint32_t textColor = 0xFFFFFF;
     uint32_t bg = 0x66000000;
     uint32_t window = 0;
-    uint32_t shadowColor = 0;
+    uint32_t badges = 0;
     int textAlpha = 255;
     int userAlpha = 255;
     int emoteAlpha = 255;
-    int shadowAlpha = 153;
+};
+
+struct Anim {
+    int x = 0;
+    int y = 0;
+    EmoteStore::Image img;
+    uint32_t alpha = 255;
+    size_t cur = 0;
 };
 
 struct Bitmap {
     int w = 0;
     int h = 0;
     std::vector<uint32_t> px;
+    std::vector<uint32_t> base;
+    std::vector<Anim> anims;
+    bool pending = false;
 };
 
 struct BlitFx {
@@ -47,4 +64,5 @@ inline int lineHeightOf(const Font& f)
 uint32_t premultiplied(uint32_t argb);
 void unpremultiply(std::vector<uint32_t>& px);
 Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emotes);
+bool advanceAnims(Bitmap& b, long long ms, long long& remain);
 void blit(const Bitmap& b, std::vector<uint32_t>& canvas, int cw, int ch, int y, const BlitFx& fx);
