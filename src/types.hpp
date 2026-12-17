@@ -15,6 +15,7 @@ struct ChatMsg {
     uint32_t color = 0;
     std::u32string text;
     std::string roomId;
+    std::vector<std::string> badges;
     std::vector<EmoteSpan> emotes;
     bool action = false;
     bool system = false;
