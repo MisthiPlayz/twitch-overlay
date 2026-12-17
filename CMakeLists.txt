@@ -10,7 +10,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET openssl freetype2 fontconfig libpng)
+pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET openssl freetype2 fontconfig libpng harfbuzz libwebp libwebpdemux)
 find_package(Threads REQUIRED)
 find_package(libobs CONFIG QUIET)
 
