@@ -157,6 +157,31 @@ bool validId(std::string_view s)
     return true;
 }
 
+bool validBadge(std::string_view s)
+{
+    if (s.size() < 3 || s.size() > 96 || s.find('/') == kNone)
+        return false;
+    for (char c : s)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-'
+              || c == '/' || c == '.'))
+            return false;
+    return true;
+}
+
+void parseBadges(std::string_view v, std::vector<std::string>& out)
+{
+    size_t pos = 0;
+    while (pos < v.size() && out.size() < 12) {
+        size_t comma = v.find(',', pos);
+        if (comma == kNone)
+            comma = v.size();
+        std::string_view b = v.substr(pos, comma - pos);
+        if (validBadge(b))
+            out.emplace_back(b);
+        pos = comma + 1;
+    }
+}
+
 void parseEmotes(std::string_view v, size_t len, std::vector<EmoteSpan>& out)
 {
     size_t pos = 0;
@@ -228,6 +253,7 @@ ChatMsg userMsg(std::string_view tags, std::string_view prefix, std::string_view
     std::string_view room = tagValue(tags, "room-id");
     if (validId(room))
         m.roomId = std::string(room);
+    parseBadges(tagValue(tags, "badges"), m.badges);
     parseEmotes(tagValue(tags, "emotes"), m.text.size(), m.emotes);
     return m;
 }
