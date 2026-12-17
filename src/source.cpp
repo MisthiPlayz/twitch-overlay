@@ -42,6 +42,9 @@ struct Settings {
     bool smooth = true;
     int blur = 0;
     int opacity = 100;
+    bool seventv = true;
+    bool bttv = true;
+    bool ffz = true;
     Style style;
 };
 
@@ -204,6 +207,9 @@ Settings readSettings(obs_data_t* d)
     s.animOut.type = clampInt(obs_data_get_int(d, "anim_out_type"), 0, 7);
     s.animOut.ms = clampInt(obs_data_get_int(d, "anim_out_ms"), 50, 3000);
     s.smooth = obs_data_get_bool(d, "anim_smooth");
+    s.seventv = obs_data_get_bool(d, "emotes_7tv");
+    s.bttv = obs_data_get_bool(d, "emotes_bttv");
+    s.ffz = obs_data_get_bool(d, "emotes_ffz");
     return s;
 }
 
@@ -235,6 +241,7 @@ private:
     std::deque<ChatMsg> inbox_;
     Settings pending_;
     bool cfgDirty_ = false;
+    bool refresh_ = false;
     bool quit_ = false;
     std::atomic<bool> quitFlag_{false};
     std::vector<uint32_t> canvas_;
@@ -266,8 +273,16 @@ private:
     std::thread worker_;
 };
 
-Overlay::Overlay() : irc_([this](ChatMsg&& m) { push(std::move(m)); })
+Overlay::Overlay()
+    : irc_([this](ChatMsg&& m) { push(std::move(m)); }, [this](const std::string& room) { emotes_.setRoom(room); })
 {
+    emotes_.setOnChange([this] {
+        {
+            std::lock_guard<std::mutex> lk(mx_);
+            refresh_ = true;
+        }
+        cv_.notify_one();
+    });
     char dir[512];
     if (os_get_config_path(dir, sizeof dir, "obs-studio/plugin_config/twitch-chat-overlay/emotes") > 0)
         cacheDir_ = dir;
@@ -287,6 +302,7 @@ Overlay::~Overlay()
     cv_.notify_all();
     worker_.join();
     irc_.stop();
+    emotes_.stop();
     obs_enter_graphics();
     if (tex_)
         gs_texture_destroy(tex_);
@@ -380,7 +396,9 @@ bool Overlay::applyConfig(const Settings& s)
         if (fontReady_)
             emotes_.configure(lineHeightOf(font_), cacheDir_);
     }
+    emotes_.setProviders(s.seventv, s.bttv, s.ffz);
     if (channelChanged) {
+        emotes_.setRoom(std::string());
         hist_.clear();
         wantChannel_ = s.channel;
         joinAt_ = s.channel.empty() ? Clock::now() : Clock::now() + std::chrono::milliseconds(700);
@@ -396,6 +414,8 @@ void Overlay::addMessage(ChatMsg&& m)
     if (!fontReady_)
         return;
     emotes_.trim();
+    if (!m.roomId.empty())
+        emotes_.setRoom(m.roomId);
     Entry e;
     e.bm = rasterize(m, cur_.style, font_, emotes_);
     if (e.bm.h <= 0)
@@ -512,7 +532,7 @@ void Overlay::loop()
 {
     std::unique_lock<std::mutex> lk(mx_);
     for (;;) {
-        auto ready = [this] { return quit_ || cfgDirty_ || !inbox_.empty(); };
+        auto ready = [this] { return quit_ || cfgDirty_ || refresh_ || !inbox_.empty(); };
         Clock::time_point t = wakeAt();
         if (t == Clock::time_point::max())
             cv_.wait(lk, ready);
@@ -530,6 +550,15 @@ void Overlay::loop()
             lk.lock();
             if (chg)
                 inbox_.clear();
+            changed = true;
+        }
+        if (refresh_) {
+            refresh_ = false;
+            lk.unlock();
+            if (fontReady_)
+                for (Entry& e : hist_)
+                    e.bm = rasterize(e.msg, cur_.style, font_, emotes_);
+            lk.lock();
             changed = true;
         }
         if (joinAt_ <= Clock::now()) {
@@ -642,6 +671,9 @@ void defaults(obs_data_t* d)
     obs_data_set_default_int(d, "anim_out_type", FxFade);
     obs_data_set_default_int(d, "anim_out_ms", 300);
     obs_data_set_default_bool(d, "anim_smooth", true);
+    obs_data_set_default_bool(d, "emotes_7tv", true);
+    obs_data_set_default_bool(d, "emotes_bttv", true);
+    obs_data_set_default_bool(d, "emotes_ffz", true);
     obs_data_t* f = obs_data_create();
     obs_data_set_default_string(f, "face", "Sans Serif");
     obs_data_set_default_string(f, "style", "");
@@ -715,6 +747,12 @@ obs_properties_t* properties(void*)
     addPercent(text, "user_opacity", "Username opacity");
     addPercent(text, "emote_opacity", "Emote opacity");
     obs_properties_add_group(p, "grp_text", "Text", OBS_GROUP_NORMAL, text);
+
+    obs_properties_t* emotes = obs_properties_create();
+    obs_properties_add_bool(emotes, "emotes_7tv", "7TV emotes");
+    obs_properties_add_bool(emotes, "emotes_bttv", "BTTV emotes");
+    obs_properties_add_bool(emotes, "emotes_ffz", "FFZ emotes");
+    obs_properties_add_group(p, "grp_emotes", "Third-party emotes", OBS_GROUP_NORMAL, emotes);
 
     obs_properties_t* shadow = obs_properties_create();
     obs_properties_add_color(shadow, "shadow_color", "Color");
