@@ -76,7 +76,7 @@ uint32_t readable(uint32_t rgb)
     return (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
 }
 
-void drawGlyph(Bitmap& bm, const Glyph& g, int ox, int oy, uint32_t rgb, uint32_t scale, bool silhouette)
+void drawGlyph(Bitmap& bm, const Glyph& g, int ox, int oy, uint32_t rgb, uint32_t scale)
 {
     int gx = ox + g.left;
     int gy = oy - g.top;
@@ -92,18 +92,11 @@ void drawGlyph(Bitmap& bm, const Glyph& g, int ox, int oy, uint32_t rgb, uint32_
                 if (x < 0 || x >= bm.w)
                     continue;
                 uint32_t s = src[col];
-                if (silhouette) {
-                    uint32_t c = div255((s >> 24) * scale);
-                    if (!c)
-                        continue;
-                    over(dst[x], premulColor(rgb, c));
-                } else {
-                    if (!(s >> 24))
-                        continue;
-                    if (scale != 255)
-                        s = scalePx(s, scale);
-                    over(dst[x], s);
-                }
+                if (!(s >> 24))
+                    continue;
+                if (scale != 255)
+                    s = scalePx(s, scale);
+                over(dst[x], s);
             }
             continue;
         }
@@ -122,20 +115,25 @@ void drawGlyph(Bitmap& bm, const Glyph& g, int ox, int oy, uint32_t rgb, uint32_
     }
 }
 
-void drawEmote(Bitmap& bm, const EmoteImg& e, int x, int y, uint32_t alpha)
+void drawFrame(Bitmap& bm, const std::vector<uint32_t>& px, int w, int h, int x, int y, uint32_t alpha)
 {
-    for (int row = 0; row < e.h; ++row) {
+    const int c0 = std::max(0, -x);
+    const int c1 = std::min(w, bm.w - x);
+    if (c1 <= c0)
+        return;
+    for (int row = 0; row < h; ++row) {
         int yy = y + row;
         if (yy < 0 || yy >= bm.h)
             continue;
-        for (int col = 0; col < e.w; ++col) {
-            int xx = x + col;
-            if (xx < 0 || xx >= bm.w)
+        const uint32_t* src = px.data() + static_cast<size_t>(row) * static_cast<size_t>(w);
+        uint32_t* dst = bm.px.data() + static_cast<size_t>(yy) * static_cast<size_t>(bm.w) + static_cast<size_t>(x);
+        for (int c = c0; c < c1; ++c) {
+            uint32_t s = src[c];
+            if (!(s >> 24))
                 continue;
-            uint32_t s = e.px[static_cast<size_t>(row) * static_cast<size_t>(e.w) + static_cast<size_t>(col)];
             if (alpha != 255)
                 s = scalePx(s, alpha);
-            over(bm.px[static_cast<size_t>(yy) * static_cast<size_t>(bm.w) + static_cast<size_t>(xx)], s);
+            over(dst[c], s);
         }
     }
 }
@@ -143,11 +141,28 @@ void drawEmote(Bitmap& bm, const EmoteImg& e, int x, int y, uint32_t alpha)
 struct Item {
     enum Kind { Word, Emote, Space } kind = Word;
     std::vector<const Glyph*> glyphs;
-    const EmoteImg* img = nullptr;
+    EmoteStore::Image img;
     int w = 0;
+    int dy = 0;
     uint32_t color = 0;
     uint32_t alpha = 255;
 };
+
+constexpr int kBadgeGap = 3;
+
+uint32_t badgeBit(const std::string& badge)
+{
+    const std::string set = badge.substr(0, badge.find('/'));
+    if (set == "broadcaster")
+        return BadgeBroadcaster;
+    if (set == "moderator" || set == "lead_moderator")
+        return BadgeModerator;
+    if (set == "vip")
+        return BadgeVip;
+    if (set == "subscriber" || set == "founder")
+        return BadgeSubscriber;
+    return BadgeOther;
+}
 
 struct Placed {
     Item it;
@@ -234,14 +249,48 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
         bodyRgb = userRgb;
 
     std::vector<Item> items;
-    items.reserve(m.text.size() / 4 + 4);
+    items.reserve(m.text.size() / 4 + 8);
 
     const uint32_t userA = static_cast<uint32_t>(std::clamp(st.userAlpha, 0, 255));
     const uint32_t textA = static_cast<uint32_t>(std::clamp(st.textAlpha, 0, 255));
     const uint32_t emoteA = static_cast<uint32_t>(std::clamp(st.emoteAlpha, 0, 255));
-    const uint32_t shadowA = static_cast<uint32_t>(std::clamp(st.shadowAlpha, 0, 255));
+
+    auto addImage = [&](Fetch f, const EmoteStore::Image& img, int pendingW, uint32_t alpha, int gap, bool center) {
+        if (f == Fetch::Failed)
+            return false;
+        Item e;
+        e.kind = Item::Emote;
+        e.alpha = alpha;
+        if (f == Fetch::Ready) {
+            e.img = img;
+            e.w = img->w + gap;
+            if (center)
+                e.dy = std::max(0, (lh - img->h) / 2);
+        } else {
+            e.w = pendingW + gap;
+            out.pending = true;
+        }
+        items.push_back(std::move(e));
+        return true;
+    };
 
     if (!m.system) {
+        if (st.badges) {
+            int shown = 0;
+            for (const std::string& badge : m.badges) {
+                if (shown >= 6)
+                    break;
+                if (!(st.badges & badgeBit(badge)))
+                    continue;
+                std::string id;
+                if (!emotes.lookupBadge(badge, id))
+                    continue;
+                EmoteStore::Image img;
+                Fetch f = emotes.get(id, img);
+                if (addImage(f, img, emotes.badgeHeight(), userA, kBadgeGap, true))
+                    ++shown;
+            }
+        }
         std::u32string head = m.user;
         if (!m.action)
             head += U':';
@@ -260,13 +309,9 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
             return;
         std::string key;
         if (!m.system && emotes.lookup(word, key)) {
-            if (const EmoteImg* img = emotes.get(key)) {
-                Item e;
-                e.kind = Item::Emote;
-                e.img = img;
-                e.w = img->w;
-                e.alpha = emoteA;
-                items.push_back(std::move(e));
+            EmoteStore::Image img;
+            Fetch f = emotes.get(key, img);
+            if (addImage(f, img, lh, emoteA, 0, false)) {
                 word.clear();
                 return;
             }
@@ -282,17 +327,10 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
         if (ei < m.emotes.size() && m.emotes[ei].start == i) {
             flush();
             const EmoteSpan& sp = m.emotes[ei];
-            const EmoteImg* img = emotes.get(sp.id);
-            if (img) {
-                Item e;
-                e.kind = Item::Emote;
-                e.img = img;
-                e.w = img->w;
-                e.alpha = emoteA;
-                items.push_back(std::move(e));
-            } else {
+            EmoteStore::Image img;
+            Fetch f = emotes.get(sp.id, img);
+            if (!addImage(f, img, lh, emoteA, 0, false))
                 items.push_back(makeWord(font, text.substr(sp.start, sp.end - sp.start + 1), bodyRgb, textA));
-            }
             i = static_cast<size_t>(sp.end) + 1;
             ++ei;
             continue;
@@ -379,33 +417,72 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
     uint32_t bg = premulColor(st.bg & 0xFFFFFF, st.bg >> 24);
     out.px.assign(static_cast<size_t>(out.w) * static_cast<size_t>(out.h), bg);
 
-    if (st.shadow) {
-        for (const Placed& p : placed) {
-            if (p.it.kind != Item::Word)
-                continue;
-            int px = st.pad + p.x;
-            int base = vpad + p.line * lh + font.ascent() + 1;
-            const uint32_t sa = div255(shadowA * p.it.alpha);
-            for (const Glyph* g : p.it.glyphs) {
-                drawGlyph(out, *g, px + 1, base + 1, st.shadowColor, sa, true);
-                px += g->adv;
-            }
-        }
-    }
+    bool hasAnim = false;
     for (const Placed& p : placed) {
-        int px = st.pad + p.x;
-        int top = vpad + p.line * lh;
+        const int px = st.pad + p.x;
+        const int top = vpad + p.line * lh;
         if (p.it.kind == Item::Emote) {
-            drawEmote(out, *p.it.img, px, top, p.it.alpha);
+            if (!p.it.img)
+                continue;
+            if (p.it.img->animated()) {
+                hasAnim = true;
+                continue;
+            }
+            drawFrame(out, p.it.img->px, p.it.img->w, p.it.img->h, px, top + p.it.dy, p.it.alpha);
             continue;
         }
-        int base = top + font.ascent() + 1;
+        if (p.it.kind != Item::Word)
+            continue;
+        int gx = px;
+        const int base = top + font.ascent() + 1;
         for (const Glyph* g : p.it.glyphs) {
-            drawGlyph(out, *g, px, base, p.it.color, p.it.alpha, false);
-            px += g->adv;
+            drawGlyph(out, *g, gx, base, p.it.color, p.it.alpha);
+            gx += g->adv;
+        }
+    }
+    if (hasAnim) {
+        out.base = out.px;
+        for (const Placed& p : placed) {
+            if (p.it.kind != Item::Emote || !p.it.img || !p.it.img->animated())
+                continue;
+            Anim a;
+            a.x = st.pad + p.x;
+            a.y = vpad + p.line * lh + p.it.dy;
+            a.img = p.it.img;
+            a.alpha = p.it.alpha;
+            drawFrame(out, a.img->px, a.img->w, a.img->h, a.x, a.y, a.alpha);
+            out.anims.push_back(std::move(a));
         }
     }
     return out;
+}
+
+bool advanceAnims(Bitmap& b, long long ms, long long& remain)
+{
+    bool changed = false;
+    for (Anim& a : b.anims) {
+        long long rem = 0;
+        const size_t idx = a.img->frameAt(ms, &rem);
+        if (rem < remain)
+            remain = rem;
+        if (idx == a.cur)
+            continue;
+        a.cur = idx;
+        const int c0 = std::max(0, -a.x);
+        const int c1 = std::min(a.img->w, b.w - a.x);
+        if (c1 > c0) {
+            for (int r = 0; r < a.img->h; ++r) {
+                const int yy = a.y + r;
+                if (yy < 0 || yy >= b.h)
+                    continue;
+                const size_t off = static_cast<size_t>(yy) * static_cast<size_t>(b.w) + static_cast<size_t>(a.x + c0);
+                std::memcpy(&b.px[off], &b.base[off], static_cast<size_t>(c1 - c0) * sizeof(uint32_t));
+            }
+        }
+        drawFrame(b, a.img->frame(idx), a.img->w, a.img->h, a.x, a.y, a.alpha);
+        changed = true;
+    }
+    return changed;
 }
 
 namespace {
