@@ -1,6 +1,7 @@
 #include "render.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -76,7 +77,69 @@ uint32_t readable(uint32_t rgb)
     return (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
 }
 
-void drawGlyph(Bitmap& bm, const Glyph& g, int ox, int oy, uint32_t rgb, uint32_t scale)
+const uint8_t* textLut(uint32_t rgb, int weight)
+{
+    constexpr int kBuckets = 32;
+    static std::vector<std::array<uint8_t, 256>> tabs(static_cast<size_t>(101 * kBuckets));
+    static std::vector<bool> ready(static_cast<size_t>(101 * kBuckets), false);
+    weight = std::clamp(weight, -50, 50);
+    const int r = static_cast<int>((rgb >> 16) & 255);
+    const int g = static_cast<int>((rgb >> 8) & 255);
+    const int b = static_cast<int>(rgb & 255);
+    const int bucket = std::clamp(((r * 299 + g * 587 + b * 114) / 1000) * kBuckets / 256, 0, kBuckets - 1);
+    const size_t idx = static_cast<size_t>((weight + 50) * kBuckets + bucket);
+    if (!ready[idx]) {
+        const double lum = (static_cast<double>(bucket) + 0.5) / static_cast<double>(kBuckets);
+        const double contrast = 0.5 * (1.0 - lum);
+        const double e = std::pow(1.6, -static_cast<double>(weight) / 50.0);
+        for (int i = 0; i < 256; ++i) {
+            const double a = i / 255.0;
+            const double boosted = std::min(1.0, a + (1.0 - a) * a * contrast);
+            tabs[idx][static_cast<size_t>(i)] = static_cast<uint8_t>(std::lround(255.0 * std::pow(boosted, e)));
+        }
+        ready[idx] = true;
+    }
+    return tabs[idx].data();
+}
+
+void drawMask(Bitmap& bm, const Mask& m, int ox, int oy, uint32_t rgb, uint32_t scale)
+{
+    int gx = ox + m.left;
+    int gy = oy - m.top;
+    for (int row = 0; row < m.h; ++row) {
+        int y = gy + row;
+        if (y < 0 || y >= bm.h)
+            continue;
+        uint32_t* dst = bm.px.data() + static_cast<size_t>(y) * static_cast<size_t>(bm.w);
+        const uint8_t* src = m.a.data() + static_cast<size_t>(row) * static_cast<size_t>(m.w);
+        for (int col = 0; col < m.w; ++col) {
+            int x = gx + col;
+            if (x < 0 || x >= bm.w)
+                continue;
+            uint32_t c = src[col];
+            if (!c)
+                continue;
+            if (scale != 255)
+                c = div255(c * scale);
+            over(dst[x], premulColor(rgb, c));
+        }
+    }
+}
+
+void drawBorder(Bitmap& bm, int size, uint32_t rgb, uint32_t alpha)
+{
+    const uint32_t c = premulColor(rgb, alpha);
+    const int t = std::min(size, std::min(bm.w, bm.h) / 2);
+    for (int y = 0; y < bm.h; ++y) {
+        uint32_t* row = bm.px.data() + static_cast<size_t>(y) * static_cast<size_t>(bm.w);
+        const bool edge = y < t || y >= bm.h - t;
+        for (int x = 0; x < bm.w; ++x)
+            if (edge || x < t || x >= bm.w - t)
+                over(row[x], c);
+    }
+}
+
+void drawGlyph(Bitmap& bm, const Glyph& g, int ox, int oy, uint32_t rgb, uint32_t scale, const uint8_t* lut)
 {
     int gx = ox + g.left;
     int gy = oy - g.top;
@@ -106,6 +169,8 @@ void drawGlyph(Bitmap& bm, const Glyph& g, int ox, int oy, uint32_t rgb, uint32_
             if (x < 0 || x >= bm.w)
                 continue;
             uint32_t c = src[col];
+            if (lut)
+                c = lut[c];
             if (!c)
                 continue;
             if (scale != 255)
@@ -138,9 +203,20 @@ void drawFrame(Bitmap& bm, const std::vector<uint32_t>& px, int w, int h, int x,
     }
 }
 
+struct GlyphRef {
+    const Glyph* g = nullptr;
+    const Mask* ol = nullptr;
+    int x = 0;
+};
+
+struct Pen {
+    float x = 0.0f;
+    const Glyph* prev = nullptr;
+};
+
 struct Item {
     enum Kind { Word, Emote, Space } kind = Word;
-    std::vector<const Glyph*> glyphs;
+    std::vector<GlyphRef> glyphs;
     EmoteStore::Image img;
     int w = 0;
     int dy = 0;
@@ -170,10 +246,35 @@ struct Placed {
     int line;
 };
 
-void appendCluster(Font& font, const std::u32string& seq, std::vector<const Glyph*>& out)
+void pushText(Font& font, char32_t c, Pen& pen, std::vector<GlyphRef>& out)
+{
+    const Glyph& base = font.glyph(c, 0);
+    if (pen.prev)
+        pen.x += font.kern(*pen.prev, base);
+    int ix = static_cast<int>(std::floor(pen.x));
+    int sub = static_cast<int>(std::floor((pen.x - static_cast<float>(ix)) * 4.0f + 0.5f));
+    if (sub >= 4) {
+        sub = 0;
+        ++ix;
+    }
+    const Glyph& g = sub ? font.glyph(c, sub) : base;
+    out.push_back({&g, font.outline(c, sub), ix});
+    pen.x += base.advf;
+    pen.prev = &base;
+}
+
+void pushColor(const Glyph* g, Pen& pen, std::vector<GlyphRef>& out)
+{
+    const int ix = static_cast<int>(std::lround(pen.x));
+    out.push_back({g, nullptr, ix});
+    pen.x = static_cast<float>(ix + g->adv);
+    pen.prev = nullptr;
+}
+
+void appendCluster(Font& font, const std::u32string& seq, Pen& pen, std::vector<GlyphRef>& out)
 {
     if (const Glyph* g = font.emoji(seq)) {
-        out.push_back(g);
+        pushColor(g, pen, out);
         return;
     }
     if (seq.find(char32_t(0x200D)) != std::u32string::npos) {
@@ -182,7 +283,7 @@ void appendCluster(Font& font, const std::u32string& seq, std::vector<const Glyp
             size_t z = seq.find(char32_t(0x200D), start);
             size_t end = z == std::u32string::npos ? seq.size() : z;
             if (end > start)
-                appendCluster(font, seq.substr(start, end - start), out);
+                appendCluster(font, seq.substr(start, end - start), pen, out);
             if (z == std::u32string::npos)
                 break;
             start = z + 1;
@@ -194,26 +295,11 @@ void appendCluster(Font& font, const std::u32string& seq, std::vector<const Glyp
             continue;
         if (c > 0x7F) {
             if (const Glyph* g = font.emoji(std::u32string(1, c))) {
-                out.push_back(g);
+                pushColor(g, pen, out);
                 continue;
             }
         }
-        out.push_back(&font.glyph(c));
-    }
-}
-
-void appendGlyphs(Font& font, const std::u32string& s, std::vector<const Glyph*>& out)
-{
-    size_t i = 0;
-    while (i < s.size()) {
-        size_t len = emojiLength(s, i);
-        if (len > 0) {
-            appendCluster(font, s.substr(i, len), out);
-            i += len;
-            continue;
-        }
-        out.push_back(&font.glyph(s[i]));
-        ++i;
+        pushText(font, c, pen, out);
     }
 }
 
@@ -224,9 +310,19 @@ Item makeWord(Font& font, const std::u32string& s, uint32_t color, uint32_t alph
     it.color = color;
     it.alpha = alpha;
     it.glyphs.reserve(s.size());
-    appendGlyphs(font, s, it.glyphs);
-    for (const Glyph* g : it.glyphs)
-        it.w += g->adv;
+    Pen pen;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t len = emojiLength(s, i);
+        if (len > 0) {
+            appendCluster(font, s.substr(i, len), pen, it.glyphs);
+            i += len;
+            continue;
+        }
+        pushText(font, s[i], pen, it.glyphs);
+        ++i;
+    }
+    it.w = static_cast<int>(std::ceil(pen.x));
     return it;
 }
 
@@ -236,7 +332,10 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
 {
     Bitmap out;
     const int lh = lineHeightOf(font);
-    const int maxW = std::max(lh, st.width - 2 * st.pad);
+    const int ext = font.outlineExtent();
+    const int bw = st.border ? std::clamp(st.borderSize, 1, 32) : 0;
+    const int hp = std::max(st.pad, ext) + bw;
+    const int maxW = std::max(lh, st.width - 2 * hp - (font.height() + 5) / 6);
     const int spaceW = std::max(1, font.glyph(U' ').adv);
 
     uint32_t userRgb = st.textColor;
@@ -371,28 +470,31 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
                 ++line;
                 x = 0;
             }
+            const size_t count = it.glyphs.size();
+            auto beginOf = [&](size_t k) { return k < count ? it.glyphs[k].x : it.w; };
             size_t start = 0;
-            while (start < it.glyphs.size()) {
-                int w = 0;
-                size_t k = start;
-                while (k < it.glyphs.size()) {
-                    int a = it.glyphs[k]->adv;
-                    if (w + a > maxW && k > start)
-                        break;
-                    w += a;
+            while (start < count) {
+                const int x0 = it.glyphs[start].x;
+                size_t k = start + 1;
+                while (k < count && beginOf(k + 1) - x0 <= maxW)
                     ++k;
-                }
                 Item part;
                 part.kind = Item::Word;
-                part.glyphs.assign(it.glyphs.begin() + static_cast<long>(start), it.glyphs.begin() + static_cast<long>(k));
-                part.w = w;
+                part.glyphs.reserve(k - start);
+                for (size_t gi = start; gi < k; ++gi) {
+                    GlyphRef r = it.glyphs[gi];
+                    r.x -= x0;
+                    part.glyphs.push_back(r);
+                }
+                part.w = beginOf(k) - x0;
                 part.color = it.color;
                 part.alpha = it.alpha;
+                const int w = part.w;
                 placed.push_back({std::move(part), 0, line});
                 right = std::max(right, w);
                 x = w;
                 start = k;
-                if (start < it.glyphs.size()) {
+                if (start < count) {
                     ++line;
                     x = 0;
                 }
@@ -411,16 +513,58 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
     if (placed.empty())
         return out;
 
-    const int vpad = 2;
-    out.w = std::min(st.width, right + 2 * st.pad);
-    out.h = (line + 1) * lh + 2 * vpad;
+    const int vpad = 2 + ext + bw;
+    const int asc = font.ascent();
+    int inkL = 0;
+    int inkR = 0;
+    int overTop = 0;
+    int overBot = 0;
+    auto account = [&](int x, int w, int gtop, int gh) {
+        if (w <= 0 || gh <= 0)
+            return;
+        inkL = std::min(inkL, x);
+        inkR = std::max(inkR, x + w);
+        overTop = std::max(overTop, gtop - (asc + 1));
+        overBot = std::max(overBot, gh - gtop - (lh - asc - 1));
+    };
+    for (const Placed& p : placed) {
+        if (p.it.kind != Item::Word)
+            continue;
+        for (const GlyphRef& r : p.it.glyphs) {
+            account(p.x + r.x + r.g->left, r.g->w, r.g->top, r.g->h);
+            if (r.ol)
+                account(p.x + r.x + r.ol->left, r.ol->w, r.ol->top, r.ol->h);
+        }
+    }
+    const int originX = std::max(hp, 1 - inkL);
+    const int vpadT = std::max(vpad, overTop + 1);
+    const int vpadB = std::max(vpad, overBot + 1);
+    out.w = std::min(st.width + (originX - hp), std::max(originX + right + hp, originX + inkR + 1));
+    out.h = (line + 1) * lh + vpadT + vpadB;
     uint32_t bg = premulColor(st.bg & 0xFFFFFF, st.bg >> 24);
     out.px.assign(static_cast<size_t>(out.w) * static_cast<size_t>(out.h), bg);
 
+    if (bw > 0)
+        drawBorder(out, bw, st.borderColor & 0xFFFFFF, static_cast<uint32_t>(std::clamp(st.borderAlpha, 0, 255)));
+
+    const uint32_t outlineA = static_cast<uint32_t>(std::clamp(st.outlineAlpha, 0, 255));
+    if (ext > 0) {
+        for (const Placed& p : placed) {
+            if (p.it.kind != Item::Word)
+                continue;
+            const int px = originX + p.x;
+            const int base = vpadT + p.line * lh + font.ascent() + 1;
+            const uint32_t a = div255(outlineA * p.it.alpha);
+            for (const GlyphRef& r : p.it.glyphs)
+                if (r.ol)
+                    drawMask(out, *r.ol, px + r.x, base, st.outlineColor & 0xFFFFFF, a);
+        }
+    }
+
     bool hasAnim = false;
     for (const Placed& p : placed) {
-        const int px = st.pad + p.x;
-        const int top = vpad + p.line * lh;
+        const int px = originX + p.x;
+        const int top = vpadT + p.line * lh;
         if (p.it.kind == Item::Emote) {
             if (!p.it.img)
                 continue;
@@ -433,12 +577,9 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
         }
         if (p.it.kind != Item::Word)
             continue;
-        int gx = px;
         const int base = top + font.ascent() + 1;
-        for (const Glyph* g : p.it.glyphs) {
-            drawGlyph(out, *g, gx, base, p.it.color, p.it.alpha);
-            gx += g->adv;
-        }
+        for (const GlyphRef& r : p.it.glyphs)
+            drawGlyph(out, *r.g, px + r.x, base, p.it.color, p.it.alpha, r.g->color ? nullptr : textLut(p.it.color, st.weight));
     }
     if (hasAnim) {
         out.base = out.px;
@@ -446,8 +587,8 @@ Bitmap rasterize(const ChatMsg& m, const Style& st, Font& font, EmoteStore& emot
             if (p.it.kind != Item::Emote || !p.it.img || !p.it.img->animated())
                 continue;
             Anim a;
-            a.x = st.pad + p.x;
-            a.y = vpad + p.line * lh + p.it.dy;
+            a.x = originX + p.x;
+            a.y = vpadT + p.line * lh + p.it.dy;
             a.img = p.it.img;
             a.alpha = p.it.alpha;
             drawFrame(out, a.img->px, a.img->w, a.img->h, a.x, a.y, a.alpha);
