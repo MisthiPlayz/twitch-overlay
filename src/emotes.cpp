@@ -16,8 +16,11 @@ public:
     explicit HttpPool(const std::atomic<bool>* cancel) : cancel_(cancel) {}
     int get(const std::string& host, const std::string& path, const char* accept, size_t limit,
             std::vector<uint8_t>& body);
+    int post(const std::string& host, const std::string& path, const std::string& headers, const std::string& payload,
+             size_t limit, std::vector<uint8_t>& body);
 
 private:
+    int exchange(const std::string& host, const std::string& req, size_t limit, std::vector<uint8_t>& body);
     using Clock = std::chrono::steady_clock;
 
     struct Conn {
@@ -428,25 +431,21 @@ std::string badgeUuid(const std::string& url)
     return safeBadgeId(id) ? id : std::string();
 }
 
-void collectBadges(const Json& root, Table& out)
+void collectBadges(const Json* list, Table& out)
 {
-    const Json* sets = root.get("badge_sets");
-    if (!sets || sets->t != Json::Obj)
+    if (!list || list->t != Json::Arr)
         return;
-    for (size_t i = 0; i < sets->keys.size(); ++i) {
-        const Json* vers = sets->vals[i].get("versions");
-        if (!vers || vers->t != Json::Obj)
+    for (const Json& e : list->a) {
+        const Json* setId = e.get("setID");
+        const Json* version = e.get("version");
+        const Json* url = e.get("imageURL");
+        if (!setId || !version || !url || url->t != Json::Str)
             continue;
-        for (size_t j = 0; j < vers->keys.size(); ++j) {
-            const Json* url = vers->vals[j].get("image_url_1x");
-            if (!url || url->t != Json::Str)
-                continue;
-            std::string uuid = badgeUuid(url->s);
-            std::string name = sets->keys[i] + "/" + vers->keys[j];
-            if (uuid.empty() || !validBadgeName(name))
-                continue;
-            out.emplace(name, "tb:" + uuid);
-        }
+        std::string uuid = badgeUuid(url->s);
+        std::string name = setId->str() + "/" + version->str();
+        if (uuid.empty() || !validBadgeName(name))
+            continue;
+        out.emplace(name, "tb:" + uuid);
     }
 }
 
@@ -867,13 +866,29 @@ bool makeTarget(const std::string& id, int height, int badge, const char* scale,
 int HttpPool::get(const std::string& host, const std::string& path, const char* accept, size_t limit,
                   std::vector<uint8_t>& body)
 {
+    std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host
+        + "\r\nUser-Agent: obs-twitch-chat-overlay\r\nAccept: " + accept
+        + "\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n";
+    return exchange(host, req, limit, body);
+}
+
+int HttpPool::post(const std::string& host, const std::string& path, const std::string& headers,
+                   const std::string& payload, size_t limit, std::vector<uint8_t>& body)
+{
+    std::string req = "POST " + path + " HTTP/1.1\r\nHost: " + host
+        + "\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
+          "\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nContent-Type: application/json"
+          "\r\nContent-Length: " + std::to_string(payload.size()) + "\r\n" + headers
+        + "Connection: keep-alive\r\n\r\n" + payload;
+    return exchange(host, req, limit, body);
+}
+
+int HttpPool::exchange(const std::string& host, const std::string& req, size_t limit, std::vector<uint8_t>& body)
+{
     std::unique_ptr<Conn>& slot = conns_[host];
     if (!slot)
         slot = std::make_unique<Conn>();
     Conn& c = *slot;
-    std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host
-        + "\r\nUser-Agent: obs-twitch-chat-overlay\r\nAccept: " + accept
-        + "\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n";
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (cancelled())
             return -1;
@@ -1210,6 +1225,37 @@ void EmoteStore::loader()
 
 bool EmoteStore::loadTable(HttpPool& http, const Job& job, Table& out)
 {
+    if (job.provider == kBadges) {
+        const std::string query = job.channel
+            ? "{\"query\":\"query{user(id:\\\"" + job.room
+                + "\\\"){broadcastBadges{imageURL(size:DOUBLE),setID,version}}}\",\"variables\":{}}"
+            : std::string("{\"query\":\"query{badges{imageURL(size:DOUBLE),setID,version}}\",\"variables\":{}}");
+        std::vector<uint8_t> body;
+        const int status = http.post("gql.twitch.tv", "/gql", "Client-ID: kimne78kx3ncx6brgo4mv6wki5h1ko\r\n", query,
+                                     8u << 20, body);
+        if (status != 200)
+            return false;
+        body.push_back(0);
+        Json root;
+        JsonParser parser(reinterpret_cast<const char*>(body.data()),
+                          reinterpret_cast<const char*>(body.data()) + body.size() - 1);
+        if (!parser.parse(root))
+            return false;
+        const Json* data = root.get("data");
+        if (!data || data->t != Json::Obj)
+            return false;
+        if (job.channel) {
+            const Json* user = data->get("user");
+            if (user && user->t == Json::Obj)
+                collectBadges(user->get("broadcastBadges"), out);
+        } else {
+            collectBadges(data->get("badges"), out);
+            if (out.empty())
+                return false;
+        }
+        return true;
+    }
+
     std::string host;
     std::string path;
     if (job.provider == kSeventv) {
@@ -1218,12 +1264,9 @@ bool EmoteStore::loadTable(HttpPool& http, const Job& job, Table& out)
     } else if (job.provider == kBttv) {
         host = "api.betterttv.net";
         path = job.channel ? "/3/cached/users/twitch/" + job.room : std::string("/3/cached/emotes/global");
-    } else if (job.provider == kFfz) {
+    } else {
         host = "api.frankerfacez.com";
         path = job.channel ? "/v1/room/id/" + job.room : std::string("/v1/set/global");
-    } else {
-        host = "badges.twitch.tv";
-        path = job.channel ? "/v1/badges/channels/" + job.room + "/display" : std::string("/v1/badges/global/display");
     }
 
     std::vector<uint8_t> body;
@@ -1255,7 +1298,7 @@ bool EmoteStore::loadTable(HttpPool& http, const Job& job, Table& out)
         } else {
             collect(&root, "code", "bttv", false, out);
         }
-    } else if (job.provider == kFfz) {
+    } else {
         const Json* sets = root.get("sets");
         if (sets && sets->t == Json::Obj) {
             std::vector<std::string> allowed;
@@ -1273,8 +1316,6 @@ bool EmoteStore::loadTable(HttpPool& http, const Job& job, Table& out)
                 collect(sets->vals[i].get("emoticons"), "name", "ffz", true, out);
             }
         }
-    } else {
-        collectBadges(root, out);
     }
     return true;
 }
