@@ -197,15 +197,20 @@ size_t emojiLength(const std::u32string& s, size_t i)
 Font::~Font()
 {
     release();
+    if (stroker_)
+        FT_Stroker_Done(stroker_);
     if (lib_)
         FT_Done_FreeType(lib_);
 }
 
 void Font::release()
 {
-    for (Face& f : faces_)
+    for (Face& f : faces_) {
+        if (f.hb)
+            hb_font_destroy(f.hb);
         if (f.face)
             FT_Done_Face(f.face);
+    }
     faces_.clear();
     for (ColorFace& f : color_) {
         if (f.hb)
@@ -215,7 +220,9 @@ void Font::release()
     }
     color_.clear();
     cache_.clear();
+    ocache_.clear();
     ecache_.clear();
+    kcache_.clear();
     ascent_ = 0;
     height_ = 0;
 }
@@ -234,6 +241,17 @@ FT_Face Font::open(Face& f)
         FT_Done_Face(face);
         return nullptr;
     }
+    hb_blob_t* blob = hb_blob_create_from_file(f.path.c_str());
+    if (hb_blob_get_length(blob) > 0) {
+        hb_face_t* hf = hb_face_create(blob, static_cast<unsigned int>(f.index) & 0xFFFFu);
+        f.hb = hb_font_create(hf);
+        hb_face_destroy(hf);
+        if (f.hb) {
+            hb_font_set_scale(f.hb, px_ * 64, px_ * 64);
+            hb_font_set_ppem(f.hb, static_cast<unsigned int>(px_), static_cast<unsigned int>(px_));
+        }
+    }
+    hb_blob_destroy(blob);
     f.face = face;
     return face;
 }
@@ -396,7 +414,7 @@ bool Font::load(const std::string& family, bool bold, bool italic, int px)
                 continue;
 #endif
             FcPatternGetInteger(set->fonts[i], FC_INDEX, 0, &idx);
-            faces_.push_back({reinterpret_cast<const char*>(file), idx, nullptr, false});
+            faces_.push_back({reinterpret_cast<const char*>(file), idx, nullptr, nullptr, false});
         }
         FcFontSetDestroy(set);
     }
@@ -420,26 +438,35 @@ bool Font::load(const std::string& family, bool bold, bool italic, int px)
     return height_ > 0;
 }
 
-const Glyph& Font::glyph(char32_t c)
+const Glyph& Font::glyph(char32_t c, int sub)
 {
-    auto it = cache_.find(c);
+    sub = std::clamp(sub, 0, 3);
+    const uint32_t key = (static_cast<uint32_t>(c) << 2) | static_cast<uint32_t>(sub);
+    auto it = cache_.find(key);
     if (it != cache_.end())
         return it->second;
 
     Glyph g;
+    g.cp = c;
     if (isInvisible(c))
-        return cache_.emplace(c, std::move(g)).first->second;
+        return cache_.emplace(key, std::move(g)).first->second;
 
     bool found = false;
-    for (Face& f : faces_) {
-        FT_Face face = open(f);
+    for (size_t fi = 0; fi < faces_.size() && !found; ++fi) {
+        FT_Face face = open(faces_[fi]);
         if (!face)
             continue;
         FT_UInt gi = FT_Get_Char_Index(face, c);
         if (!gi)
             continue;
-        if (FT_Load_Glyph(face, gi, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT))
-            continue;
+        if (FT_Load_Glyph(face, gi, FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LIGHT)) {
+            if (FT_Load_Glyph(face, gi, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT))
+                continue;
+        } else if (face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+            FT_Outline_Translate(&face->glyph->outline, sub * 16, 0);
+            if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL))
+                continue;
+        }
         FT_GlyphSlot slot = face->glyph;
         const FT_Bitmap& bmp = slot->bitmap;
         if (bmp.pixel_mode != FT_PIXEL_MODE_GRAY && bmp.width > 0)
@@ -454,13 +481,179 @@ const Glyph& Font::glyph(char32_t c)
         }
         g.left = slot->bitmap_left;
         g.top = slot->bitmap_top;
-        g.adv = static_cast<int>((slot->advance.x + 32) >> 6);
+        g.advf = static_cast<float>(slot->linearHoriAdvance) / 65536.0f;
+        if (g.advf <= 0.0f)
+            g.advf = static_cast<float>(slot->advance.x) / 64.0f;
+        g.adv = static_cast<int>(std::lround(g.advf));
+        g.face = static_cast<int>(fi);
         found = true;
-        break;
     }
-    if (!found)
+    if (!found) {
+        g.advf = static_cast<float>(px_) / 2.0f;
         g.adv = px_ / 2;
-    return cache_.emplace(c, std::move(g)).first->second;
+    }
+    return cache_.emplace(key, std::move(g)).first->second;
+}
+
+float Font::pairAdvance(Face& f, char32_t a, char32_t b)
+{
+    if (!f.hb)
+        return 0.0f;
+    hb_buffer_t* buf = hb_buffer_create();
+    const uint32_t text[2] = {static_cast<uint32_t>(a), static_cast<uint32_t>(b)};
+    hb_buffer_add_utf32(buf, text, 2, 0, 2);
+    hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
+    hb_buffer_set_script(buf, HB_SCRIPT_COMMON);
+    hb_buffer_set_flags(buf, HB_BUFFER_FLAG_REMOVE_DEFAULT_IGNORABLES);
+    hb_shape(f.hb, buf, nullptr, 0);
+    unsigned int n = 0;
+    hb_glyph_info_t* info = hb_buffer_get_glyph_infos(buf, &n);
+    hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(buf, &n);
+    float adv = 0.0f;
+    if (n == 2 && info && pos)
+        adv = static_cast<float>(pos[0].x_advance) / 64.0f;
+    hb_buffer_destroy(buf);
+    return adv;
+}
+
+float Font::kern(const Glyph& a, const Glyph& b)
+{
+    if (a.face < 0 || a.face != b.face || a.color || b.color || a.cp == 0 || b.cp == 0)
+        return 0.0f;
+    const uint64_t key = (static_cast<uint64_t>(a.cp) << 42) ^ (static_cast<uint64_t>(b.cp) << 21)
+        ^ static_cast<uint64_t>(a.face);
+    auto it = kcache_.find(key);
+    if (it != kcache_.end())
+        return it->second;
+    float k = 0.0f;
+    Face& f = faces_[static_cast<size_t>(a.face)];
+    const float paired = pairAdvance(f, a.cp, b.cp);
+    if (paired > 0.0f) {
+        k = paired - a.advf;
+        if (std::fabs(k) > static_cast<float>(px_) * 0.5f)
+            k = 0.0f;
+    }
+    kcache_.emplace(key, k);
+    return k;
+}
+
+void Font::setOutline(float radius, float soft)
+{
+    radius = std::clamp(radius, 0.0f, 24.0f);
+    soft = std::clamp(soft, 0.0f, 12.0f);
+    if (radius == oradius_ && soft == osoft_ && (radius <= 0.0f || stroker_))
+        return;
+    oradius_ = radius;
+    osoft_ = soft;
+    ocache_.clear();
+    if (radius > 0.0f && lib_) {
+        if (!stroker_ && FT_Stroker_New(lib_, &stroker_))
+            stroker_ = nullptr;
+        if (stroker_)
+            FT_Stroker_Set(stroker_, static_cast<FT_Fixed>(radius * 64.0f), FT_STROKER_LINECAP_ROUND,
+                           FT_STROKER_LINEJOIN_ROUND, 0);
+    }
+}
+
+int Font::outlineExtent() const
+{
+    if (oradius_ <= 0.0f || !stroker_)
+        return 0;
+    const int blur = osoft_ > 0.0f ? static_cast<int>(std::ceil(osoft_ * 2.5f)) : 0;
+    return static_cast<int>(std::ceil(oradius_)) + blur + 1;
+}
+
+const Mask* Font::outline(char32_t c, int sub)
+{
+    if (oradius_ <= 0.0f || !stroker_)
+        return nullptr;
+    sub = std::clamp(sub, 0, 3);
+    const uint32_t key = (static_cast<uint32_t>(c) << 2) | static_cast<uint32_t>(sub);
+    auto it = ocache_.find(key);
+    if (it != ocache_.end())
+        return it->second.w > 0 ? &it->second : nullptr;
+
+    Mask m;
+    const Glyph& g = glyph(c, 0);
+    if (g.face >= 0 && g.w > 0) {
+        FT_Face face = faces_[static_cast<size_t>(g.face)].face;
+        const FT_UInt gi = FT_Get_Char_Index(face, c);
+        if (gi && !FT_Load_Glyph(face, gi, FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LIGHT)
+            && face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+            FT_Outline_Translate(&face->glyph->outline, sub * 16, 0);
+            FT_Glyph fg = nullptr;
+            if (!FT_Get_Glyph(face->glyph, &fg)) {
+                if (!FT_Glyph_StrokeBorder(&fg, stroker_, 0, 1) && fg) {
+                    if (!FT_Glyph_To_Bitmap(&fg, FT_RENDER_MODE_NORMAL, nullptr, 1) && fg) {
+                        FT_BitmapGlyph bg = reinterpret_cast<FT_BitmapGlyph>(fg);
+                        const FT_Bitmap& bmp = bg->bitmap;
+                        if (bmp.pixel_mode == FT_PIXEL_MODE_GRAY && bmp.width > 0 && bmp.rows > 0) {
+                            m.w = static_cast<int>(bmp.width);
+                            m.h = static_cast<int>(bmp.rows);
+                            m.left = bg->left;
+                            m.top = bg->top;
+                            m.a.resize(static_cast<size_t>(m.w) * static_cast<size_t>(m.h));
+                            for (int r = 0; r < m.h; ++r) {
+                                const unsigned char* row = bmp.pitch >= 0
+                                    ? bmp.buffer + static_cast<long>(r) * bmp.pitch
+                                    : bmp.buffer + static_cast<long>(m.h - 1 - r) * (-bmp.pitch);
+                                std::memcpy(&m.a[static_cast<size_t>(r) * static_cast<size_t>(m.w)], row,
+                                            static_cast<size_t>(m.w));
+                            }
+                        }
+                        FT_Done_Glyph(fg);
+                    }
+                }
+            }
+        }
+    }
+
+    if (m.w > 0 && osoft_ > 0.0f) {
+        const int r = static_cast<int>(std::ceil(osoft_ * 2.5f));
+        std::vector<float> kernel(static_cast<size_t>(2 * r + 1));
+        float total = 0.0f;
+        for (int i = -r; i <= r; ++i) {
+            const float v = std::exp(-static_cast<float>(i * i) / (2.0f * osoft_ * osoft_));
+            kernel[static_cast<size_t>(i + r)] = v;
+            total += v;
+        }
+        for (float& v : kernel)
+            v /= total;
+        const int nw = m.w + 2 * r;
+        const int nh = m.h + 2 * r;
+        std::vector<float> tmp(static_cast<size_t>(nw) * static_cast<size_t>(nh), 0.0f);
+        for (int y = 0; y < m.h; ++y)
+            for (int x = 0; x < nw; ++x) {
+                float acc = 0.0f;
+                for (int i = -r; i <= r; ++i) {
+                    const int sx = x - r + i;
+                    if (sx >= 0 && sx < m.w)
+                        acc += kernel[static_cast<size_t>(i + r)]
+                            * static_cast<float>(m.a[static_cast<size_t>(y) * static_cast<size_t>(m.w) + static_cast<size_t>(sx)]);
+                }
+                tmp[static_cast<size_t>(y + r) * static_cast<size_t>(nw) + static_cast<size_t>(x)] = acc;
+            }
+        std::vector<uint8_t> out(static_cast<size_t>(nw) * static_cast<size_t>(nh), 0);
+        for (int y = 0; y < nh; ++y)
+            for (int x = 0; x < nw; ++x) {
+                float acc = 0.0f;
+                for (int i = -r; i <= r; ++i) {
+                    const int sy = y + i;
+                    if (sy >= 0 && sy < nh)
+                        acc += kernel[static_cast<size_t>(i + r)]
+                            * tmp[static_cast<size_t>(sy) * static_cast<size_t>(nw) + static_cast<size_t>(x)];
+                }
+                out[static_cast<size_t>(y) * static_cast<size_t>(nw) + static_cast<size_t>(x)]
+                    = static_cast<uint8_t>(std::clamp(static_cast<int>(acc + 0.5f), 0, 255));
+            }
+        m.a = std::move(out);
+        m.w = nw;
+        m.h = nh;
+        m.left -= r;
+        m.top += r;
+    }
+    auto ins = ocache_.emplace(key, std::move(m)).first;
+    return ins->second.w > 0 ? &ins->second : nullptr;
 }
 
 bool Font::shape(ColorFace& f, const std::u32string& seq, FT_UInt& gid) const
