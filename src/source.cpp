@@ -46,6 +46,10 @@ struct Settings {
     bool seventv = true;
     bool bttv = true;
     bool ffz = true;
+    bool hideBots = false;
+    bool hideCmds = false;
+    std::string cmdPrefix = "!";
+    std::vector<std::string> bots;
     Style style;
 };
 
@@ -152,6 +156,56 @@ Pose poseFor(int type, bool entering, float p, int w, int h, int canvasW)
     return ps;
 }
 
+const char* const kDefaultBots[] = {
+    "nightbot",       "streamelements",  "streamlabs",   "moobot",      "fossabot",       "wizebot",
+    "coebot",         "deepbot",         "phantombot",   "ankhbot",     "vivbot",         "supibot",
+    "sery_bot",       "soundalerts",     "streamlootsbot", "botrix",    "commanderroot",  "lurxx",
+    "stay_hydrated_bot", "tangerinebot", "pokemoncommunitygame", "kofistreambot", "creatisbot",
+    "streamlabsbot",  "restreambot",     "anotherttvviewer", "frostytoolsdotcom", "drinkwaterbot",
+};
+
+std::vector<std::string> splitNames(const std::string& raw)
+{
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : raw) {
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + 32);
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+            cur += c;
+        } else if (!cur.empty()) {
+            out.push_back(cur);
+            cur.clear();
+        }
+    }
+    if (!cur.empty())
+        out.push_back(cur);
+    return out;
+}
+
+bool filtered(const Settings& s, const ChatMsg& m)
+{
+    if (m.system)
+        return false;
+    if (s.hideCmds && m.text.size() > 1) {
+        const char32_t c = m.text[0];
+        const char32_t n = m.text[1];
+        if (c < 128 && s.cmdPrefix.find(static_cast<char>(c)) != std::string::npos && n != U' ' && n != c)
+            return true;
+    }
+    if (s.hideBots) {
+        std::string name;
+        for (char32_t c : m.user) {
+            if (c >= 128)
+                return false;
+            name += static_cast<char>(c >= U'A' && c <= U'Z' ? c + 32 : c);
+        }
+        if (std::find(s.bots.begin(), s.bots.end(), name) != s.bots.end())
+            return true;
+    }
+    return false;
+}
+
 Settings readSettings(obs_data_t* d)
 {
     Settings s;
@@ -205,6 +259,32 @@ Settings readSettings(obs_data_t* d)
     s.animOut.type = clampInt(obs_data_get_int(d, "anim_out_type"), 0, 7);
     s.animOut.ms = clampInt(obs_data_get_int(d, "anim_out_ms"), 50, 3000);
     s.smooth = obs_data_get_bool(d, "anim_smooth");
+    st.weight = clampInt(obs_data_get_int(d, "text_weight"), -50, 50);
+    if (obs_data_get_bool(d, "outline")) {
+        st.outline = true;
+        st.outlineColor = rgbOf(d, "outline_color");
+        st.outlineAlpha = alphaOf(d, "outline_opacity");
+        st.outlineSize = static_cast<float>(std::clamp(obs_data_get_double(d, "outline_size"), 0.5, 12.0));
+        st.outlineSoft = static_cast<float>(std::clamp(obs_data_get_double(d, "outline_soft"), 0.0, 6.0));
+    }
+    if (obs_data_get_bool(d, "border")) {
+        st.border = true;
+        st.borderColor = rgbOf(d, "border_color");
+        st.borderAlpha = alphaOf(d, "border_opacity");
+        st.borderSize = clampInt(obs_data_get_int(d, "border_size"), 1, 16);
+    }
+    s.hideCmds = obs_data_get_bool(d, "hide_cmds");
+    s.hideBots = obs_data_get_bool(d, "hide_bots");
+    s.cmdPrefix.clear();
+    for (const char* q = obs_data_get_string(d, "cmd_prefix"); q && *q; ++q)
+        if (*q > 0x20 && *q < 0x7F && s.cmdPrefix.find(*q) == std::string::npos)
+            s.cmdPrefix += *q;
+    if (s.cmdPrefix.empty())
+        s.cmdPrefix = "!";
+    for (const char* name : kDefaultBots)
+        s.bots.push_back(name);
+    for (std::string& name : splitNames(obs_data_get_string(d, "bot_names")))
+        s.bots.push_back(std::move(name));
     if (obs_data_get_bool(d, "badges")) {
         if (obs_data_get_bool(d, "badge_broadcaster"))
             st.badges |= BadgeBroadcaster;
@@ -414,12 +494,16 @@ bool Overlay::applyConfig(const Settings& s)
             emotes_.configure(lineHeightOf(font_), cacheDir_);
     }
     emotes_.setProviders(s.seventv, s.bttv, s.ffz, s.style.badges != 0);
+    if (fontReady_)
+        font_.setOutline(s.style.outline ? s.style.outlineSize : 0.0f, s.style.outlineSoft);
     if (channelChanged) {
         emotes_.setRoom(std::string());
         hist_.clear();
         wantChannel_ = s.channel;
         joinAt_ = s.channel.empty() ? Clock::now() : Clock::now() + std::chrono::milliseconds(700);
     }
+    hist_.erase(std::remove_if(hist_.begin(), hist_.end(), [&](const Entry& e) { return filtered(cur_, e.msg); }),
+                hist_.end());
     if (fontReady_)
         for (Entry& e : hist_)
             e.bm = rasterize(e.msg, cur_.style, font_, emotes_);
@@ -428,7 +512,7 @@ bool Overlay::applyConfig(const Settings& s)
 
 void Overlay::addMessage(ChatMsg&& m)
 {
-    if (!fontReady_)
+    if (!fontReady_ || filtered(cur_, m))
         return;
     emotes_.trim();
     if (!m.roomId.empty())
@@ -710,6 +794,20 @@ void defaults(obs_data_t* d)
     obs_data_set_default_bool(d, "badge_vip", true);
     obs_data_set_default_bool(d, "badge_subscriber", true);
     obs_data_set_default_bool(d, "badge_other", true);
+    obs_data_set_default_int(d, "text_weight", 0);
+    obs_data_set_default_bool(d, "outline", false);
+    obs_data_set_default_int(d, "outline_color", 0xFF000000);
+    obs_data_set_default_int(d, "outline_opacity", 100);
+    obs_data_set_default_double(d, "outline_size", 2.0);
+    obs_data_set_default_double(d, "outline_soft", 0.0);
+    obs_data_set_default_bool(d, "border", false);
+    obs_data_set_default_int(d, "border_color", 0xFFFF4691);
+    obs_data_set_default_int(d, "border_opacity", 100);
+    obs_data_set_default_int(d, "border_size", 2);
+    obs_data_set_default_bool(d, "hide_cmds", false);
+    obs_data_set_default_string(d, "cmd_prefix", "!");
+    obs_data_set_default_bool(d, "hide_bots", false);
+    obs_data_set_default_string(d, "bot_names", "");
     obs_data_set_default_bool(d, "emotes_7tv", true);
     obs_data_set_default_bool(d, "emotes_bttv", true);
     obs_data_set_default_bool(d, "emotes_ffz", true);
@@ -785,7 +883,31 @@ obs_properties_t* properties(void*)
     obs_properties_add_bool(text, "twitch_colors", "Use Twitch username colors");
     addPercent(text, "user_opacity", "Username opacity");
     addPercent(text, "emote_opacity", "Emote opacity");
+    obs_properties_add_int_slider(text, "text_weight", "Text weight (negative = thinner, positive = bolder)", -50, 50, 1);
     obs_properties_add_group(p, "grp_text", "Text", OBS_GROUP_NORMAL, text);
+
+    obs_properties_t* outline = obs_properties_create();
+    obs_properties_add_color(outline, "outline_color", "Color");
+    addPercent(outline, "outline_opacity", "Opacity");
+    obs_property_t* osize = obs_properties_add_float_slider(outline, "outline_size", "Thickness", 0.5, 12.0, 0.5);
+    obs_property_float_set_suffix(osize, " px");
+    obs_property_t* osoft = obs_properties_add_float_slider(outline, "outline_soft", "Softness", 0.0, 6.0, 0.5);
+    obs_property_float_set_suffix(osoft, " px");
+    obs_properties_add_group(p, "outline", "Text border", OBS_GROUP_CHECKABLE, outline);
+
+    obs_properties_t* border = obs_properties_create();
+    obs_properties_add_color(border, "border_color", "Color");
+    addPercent(border, "border_opacity", "Opacity");
+    obs_property_t* bsize = obs_properties_add_int_slider(border, "border_size", "Thickness", 1, 16, 1);
+    obs_property_int_set_suffix(bsize, " px");
+    obs_properties_add_group(p, "border", "Message border", OBS_GROUP_CHECKABLE, border);
+
+    obs_properties_t* filters = obs_properties_create();
+    obs_properties_add_bool(filters, "hide_cmds", "Hide commands");
+    obs_properties_add_text(filters, "cmd_prefix", "Command prefix characters", OBS_TEXT_DEFAULT);
+    obs_properties_add_bool(filters, "hide_bots", "Hide bot messages");
+    obs_properties_add_text(filters, "bot_names", "Extra bot names (separated by commas or spaces)", OBS_TEXT_MULTILINE);
+    obs_properties_add_group(p, "grp_filters", "Chat filters", OBS_GROUP_NORMAL, filters);
 
     obs_properties_t* emotes = obs_properties_create();
     obs_properties_add_bool(emotes, "emotes_7tv", "7TV emotes");
