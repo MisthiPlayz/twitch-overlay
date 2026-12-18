@@ -26,6 +26,16 @@ struct Style {
     uint32_t bg = 0x66000000;
     uint32_t window = 0;
     uint32_t badges = 0;
+    int weight = 0;
+    bool outline = false;
+    uint32_t outlineColor = 0x000000;
+    int outlineAlpha = 255;
+    float outlineSize = 2.0f;
+    float outlineSoft = 0.0f;
+    bool border = false;
+    uint32_t borderColor = 0xFFFFFF;
+    int borderAlpha = 255;
+    int borderSize = 2;
     int textAlpha = 255;
     int userAlpha = 255;
     int emoteAlpha = 255;
